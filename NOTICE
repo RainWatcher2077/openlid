@@ -26,3 +26,8 @@ Tabler Icons (MIT License)
   https://github.com/tabler/tabler-icons
   The menu bar icons and the app icon glyph are derived from Tabler's
   `device-laptop` and `device-laptop-off` icons.
+
+This fork is based on openlid/openlid v2.4.0.
+Modifications by RainWatcher2077 (2026) include one-shot timers, a Simplified
+Chinese interface, scheduled refresh and an optional local-session build.
+https://github.com/RainWatcher2077/openlid

@@ -1,3 +1,4 @@
+// Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 //! Owns the live AppState. Subscribes to lid, power, and timer events;
 //! re-evaluates `should_prevent_sleep` after each event; calls into the
 //! PowerController to reconcile the helper with the desired state.
@@ -13,7 +14,7 @@ use openlid_core::state::{
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration as StdDuration;
 
 /// How long to wait before re-evaluating an in-transit auto-disable that
@@ -51,6 +52,37 @@ pub struct PrefsPatch {
 /// touching AppKit.
 pub type StateListener = Arc<dyn Fn(&Snapshot) + Send + Sync>;
 
+/// Serialize decisions and their side effects, including the final release on
+/// quit. A stale timer callback must never undo a newer menu or CLI action.
+#[derive(Default)]
+struct AppliedState {
+    system: bool,
+    display: bool,
+    stopped: bool,
+    error: Option<String>,
+}
+
+/// The preferences UI uses local times. Check the next edge even when neither
+/// power nor lid state changes. The worker also rechecks the wall clock once
+/// a minute during timed sessions to accommodate clock and time-zone changes.
+fn next_check(s: &AppState, now: DateTime<Local>) -> Option<DateTime<Local>> {
+    if !s.enabled {
+        return None;
+    }
+    let mut next = s.until;
+    if let Some(window) = &s.modifiers.schedule {
+        for boundary in [window.start, window.end] {
+            let mut delay = boundary - now.time();
+            if delay <= chrono::Duration::zero() {
+                delay += chrono::Duration::days(1);
+            }
+            let at = now + delay;
+            next = Some(next.map_or(at, |expiry| expiry.min(at)));
+        }
+    }
+    next
+}
+
 pub struct StateRuntime<P, L, S, D>
 where
     P: PowerController + 'static,
@@ -59,14 +91,8 @@ where
     D: DisplayController + 'static,
 {
     pub state: Arc<Mutex<AppState>>,
-    last_applied: Arc<Mutex<bool>>,
-    /// Tracks whether the display-sleep assertion is currently held, so
-    /// reconcile() can skip a redundant FFI call when nothing changed. The
-    /// underlying `prevent_display_sleep`/`allow_display_sleep` methods are
-    /// already idempotent — this cache is purely a noise-reduction layer
-    /// that keeps log lines down and matches the `last_applied` pattern
-    /// used for system-sleep reconciliation.
-    last_assertion_held: Arc<Mutex<bool>>,
+    applied: Mutex<AppliedState>,
+    timer: mpsc::Sender<Option<DateTime<Local>>>,
     config: Mutex<Config>,
     power: Arc<P>,
     display: Arc<D>,
@@ -74,15 +100,7 @@ where
     _power_source: Arc<S>,
     config_path: PathBuf,
     listeners: Mutex<Vec<StateListener>>,
-    /// Monotonic counter bumped every time the timer is re-armed. A scheduled
-    /// expiry thread captures the generation it was spawned for and refuses
-    /// to fire if a newer generation has been written. See `arm_timer`.
-    timer_generation: AtomicU64,
-    /// Generation counter for the in-transit auto-disable timer. Bumped
-    /// every time the network reachability flips (in either direction) so
-    /// an in-flight sleeper from a previous reachability window becomes a
-    /// no-op. Same pattern as `timer_generation` but for a separate
-    /// timer that the user-driven enable/disable path doesn't touch.
+    /// Invalidate in-flight transit checks when reachability changes.
     in_transit_generation: AtomicU64,
     /// System-activity probe for the in-transit detector. Returns `true`
     /// when the machine is doing real work (a headless agent), in which
@@ -128,10 +146,11 @@ where
             network_unreachable_since: None,
         };
 
+        let (timer, updates) = mpsc::channel();
         let rt = Arc::new(Self {
             state: Arc::new(Mutex::new(state)),
-            last_applied: Arc::new(Mutex::new(false)),
-            last_assertion_held: Arc::new(Mutex::new(false)),
+            applied: Mutex::new(AppliedState::default()),
+            timer,
             config: Mutex::new(cfg),
             power,
             display,
@@ -139,18 +158,28 @@ where
             _power_source: power_source.clone(),
             config_path,
             listeners: Mutex::new(Vec::new()),
-            timer_generation: AtomicU64::new(0),
             in_transit_generation: AtomicU64::new(0),
             busy_probe: Mutex::new(Arc::new(|| false)),
         });
 
-        let rt_for_lid = Arc::clone(&rt);
+        let weak = Arc::downgrade(&rt);
+        std::thread::Builder::new()
+            .name("openlid-timer".into())
+            .spawn(move || Self::run_timer(weak, updates))?;
+
+        // The runtime owns both observers. A strong callback would keep the
+        // runtime and its timer worker alive after their owner is dropped.
+        let rt_for_lid = Arc::downgrade(&rt);
         lid.subscribe(Arc::new(move |new_lid| {
-            rt_for_lid.on_lid_change(new_lid);
+            if let Some(rt) = rt_for_lid.upgrade() {
+                rt.on_lid_change(new_lid);
+            }
         }));
-        let rt_for_ps = Arc::clone(&rt);
+        let rt_for_ps = Arc::downgrade(&rt);
         power_source.subscribe(Arc::new(move |new_ps| {
-            rt_for_ps.on_power_change(new_ps);
+            if let Some(rt) = rt_for_ps.upgrade() {
+                rt.on_power_change(new_ps);
+            }
         }));
 
         rt.reconcile();
@@ -205,40 +234,48 @@ where
         until: Option<DateTime<Local>>,
     ) -> Result<()> {
         let effective_until = if enabled { until } else { None };
+        if !enabled {
+            let mut applied = self.applied.lock().unwrap();
+            if !applied.system {
+                // A previous denial isn't an error for an explicit Off.
+                applied.error = None;
+            }
+        }
         {
             let mut s = self.state.lock().unwrap();
             s.enabled = enabled;
             s.until = effective_until;
         }
-        // Re-arm the expiry scheduler. Any previously-scheduled thread becomes
-        // a no-op once the generation counter ticks past its captured value.
-        self.arm_timer(effective_until);
-        self.persist_and_reconcile()
+        self.persist_and_reconcile()?;
+        if let Some(message) = &self.applied.lock().unwrap().error {
+            anyhow::bail!("{message}");
+        }
+        Ok(())
     }
 
-    /// Spawn a one-shot thread that wakes at `until` and forces a reconcile.
-    /// Cheap: when no timer is set, this just bumps the generation counter
-    /// (which invalidates any in-flight sleeper).
-    fn arm_timer(self: &Arc<Self>, until: Option<DateTime<Local>>) {
-        let gen = self.timer_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let Some(until) = until else {
-            return;
-        };
-        let sleep_for = (until - Local::now()).to_std().unwrap_or(StdDuration::ZERO);
-        let rt = Arc::clone(self);
-        std::thread::spawn(move || {
-            std::thread::sleep(sleep_for);
-            // Stale-check: if a newer arm() has been called, do nothing.
-            if rt.timer_generation.load(Ordering::SeqCst) != gen {
-                return;
+    /// One interruptible wait per runtime, regardless of how many times a
+    /// countdown is changed. A timeout only asks for a fresh decision; the
+    /// currently selected deadline is checked under the state lock.
+    fn run_timer(runtime: Weak<Self>, updates: mpsc::Receiver<Option<DateTime<Local>>>) {
+        while let Ok(mut next) = updates.recv() {
+            while let Some(at) = next {
+                let wait = (at - Local::now())
+                    .to_std()
+                    .unwrap_or_default()
+                    .min(StdDuration::from_secs(60));
+                match updates.recv_timeout(wait) {
+                    Ok(replacement) => next = replacement,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let Some(rt) = runtime.upgrade() else {
+                            return;
+                        };
+                        rt.request_reconcile();
+                        break; // reconcile publishes the next deadline
+                    }
+                }
             }
-            tracing::info!("timer expired (gen {gen}); forcing reconcile");
-            // The reconcile path already clears `enabled` and `until` when it
-            // detects the expiry, then calls allow_sleep on the power
-            // controller. We just need to trigger it.
-            rt.reconcile();
-            rt.notify_listeners();
-        });
+        }
     }
 
     /// Network reachability flipped. Update state, arm or cancel the
@@ -277,9 +314,7 @@ where
     /// in-transit timeout. If, at fire time, all five guards still
     /// hold, set `enabled = false` and persist.
     ///
-    /// Same generation-counter pattern as `arm_timer`: a reachability
-    /// flip back to `true` bumps the generation and the in-flight
-    /// thread becomes a no-op.
+    /// Regaining connectivity invalidates the in-flight check.
     fn arm_in_transit_timer(self: &Arc<Self>) {
         let timeout_minutes = match self.config.lock().unwrap().in_transit_timeout_minutes {
             Some(n) if n > 0 => n,
@@ -342,7 +377,7 @@ where
                 }
                 // Best-effort persist; ignore errors so a transient disk
                 // issue doesn't prevent the safety deactivation.
-                let _ = self.persist_and_reconcile_inner();
+                let _ = self.persist_and_reconcile();
             }
         }
     }
@@ -434,16 +469,24 @@ where
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let s = self.state.lock().unwrap();
+        // Keep the same lock order as reconcile(). A requested state should
+        // never be displayed as active if authorization was refused.
+        let applied = self.applied.lock().unwrap();
         let cfg = self.config.lock().unwrap();
+        let s = self.state.lock().unwrap();
         Snapshot {
-            preventing_sleep_now: should_prevent_sleep(&s, Local::now()),
+            preventing_sleep_now: applied.system && should_prevent_sleep(&s, Local::now()),
             enabled: s.enabled,
             until: s.until,
             modifiers: s.modifiers.clone(),
             lid: s.lid,
             power: s.power,
-            helper: openlid_core::ipc::control::HelperStatus::Running,
+            helper: match &applied.error {
+                Some(message) => openlid_core::ipc::control::HelperStatus::Error {
+                    message: message.clone(),
+                },
+                None => openlid_core::ipc::control::HelperStatus::Running,
+            },
             start_at_login: cfg.start_at_login,
             activate_at_launch: cfg.activate_at_launch,
             battery_threshold_pct: cfg.battery_threshold_pct,
@@ -494,28 +537,28 @@ where
             drop(s);
             // Best-effort persist; ignore errors so a transient disk issue
             // doesn't prevent the safety deactivation from happening.
-            let _ = self.persist_and_reconcile_inner();
+            let _ = self.persist_and_reconcile();
+        } else {
+            self.request_reconcile();
         }
-        self.reconcile();
-        self.notify_listeners();
     }
 
     fn persist_and_reconcile(&self) -> Result<()> {
-        self.persist_and_reconcile_inner()
-    }
-
-    fn persist_and_reconcile_inner(&self) -> Result<()> {
-        let cfg_to_save = {
+        // Serialize writes to the shared config.tmp file. A countdown is
+        // session-only: persisting "on" without the deadline would silently
+        // turn it into an indefinite session on the next launch.
+        let saved = {
             let mut cfg = self.config.lock().unwrap();
             let s = self.state.lock().unwrap();
-            // Sync state fields that should persist
-            cfg.enabled = s.enabled;
+            cfg.enabled = s.enabled && s.until.is_none();
             cfg.modifiers = s.modifiers.clone();
-            cfg.clone()
+            drop(s);
+            cfg.save(&self.config_path)
         };
-        cfg_to_save.save(&self.config_path)?;
-        self.reconcile();
-        self.notify_listeners();
+        // Even if the disk is unavailable we must release sleep prevention
+        // on cancellation and enforce the current deadline.
+        self.request_reconcile();
+        saved?;
         Ok(())
     }
 
@@ -528,6 +571,9 @@ where
     /// `pmset -g | grep SleepDisabled` clean immediately instead of
     /// waiting for the helper's 15-second idle-exit.
     pub fn shutdown_cleanup(&self) {
+        let mut applied = self.applied.lock().unwrap();
+        applied.stopped = true;
+        let _ = self.timer.send(None);
         if let Err(e) = self.power.allow_sleep() {
             tracing::warn!("shutdown_cleanup: allow_sleep failed: {e:#}");
         }
@@ -537,41 +583,72 @@ where
     }
 
     fn reconcile(&self) {
-        // Check for expired timer first
-        let timer_expired = {
-            let s = self.state.lock().unwrap();
-            matches!(s.until, Some(t) if Local::now() >= t)
-        };
-        if timer_expired {
-            tracing::info!("timer expired; auto-deactivating");
-            let mut s = self.state.lock().unwrap();
-            s.enabled = false;
-            s.until = None;
+        let mut applied = self.applied.lock().unwrap();
+        if applied.stopped {
+            return;
         }
-
-        let desired = {
-            let s = self.state.lock().unwrap();
-            should_prevent_sleep(&s, Local::now())
+        let (mut desired, mut next) = {
+            let mut s = self.state.lock().unwrap();
+            let now = Local::now();
+            if s.until.is_some_and(|t| t <= now) {
+                tracing::info!("timer expired; auto-deactivating");
+                s.enabled = false;
+                s.until = None;
+            }
+            (should_prevent_sleep(&s, now), next_check(&s, now))
         };
 
-        // (1) System-sleep prevention via the helper. Same as before.
-        {
-            let mut last = self.last_applied.lock().unwrap();
-            if *last != desired {
-                let r = if desired {
-                    self.power.prevent_sleep()
-                } else {
-                    self.power.allow_sleep()
-                };
-                match r {
-                    Ok(()) => {
-                        tracing::info!("reconcile: prevent_sleep = {desired}");
-                        *last = desired;
-                    }
-                    Err(e) => {
-                        tracing::error!("reconcile failed: {e}");
+        let interrupted = applied.system && desired && self.power.session_ended();
+        if interrupted || applied.system != desired {
+            let r = if interrupted {
+                // A separate process ended this session. Never prompt to
+                // silently take it back, especially with the lid closed.
+                if self.power.allow_sleep().is_ok() {
+                    applied.system = false;
+                }
+                Err(openlid_core::platform::PlatformError::Native(
+                    "Power session ended".into(),
+                ))
+            } else if desired {
+                self.power.prevent_sleep()
+            } else {
+                self.power.allow_sleep()
+            };
+            match r {
+                Ok(()) => {
+                    applied.error = None;
+                    tracing::info!("reconcile: prevent_sleep = {desired}");
+                    applied.system = desired;
+                }
+                Err(e) => {
+                    tracing::error!("reconcile failed: {e}");
+                    applied.error = Some(e.to_string());
+                    // Local builds prompt interactively. Cancel means stop,
+                    // never re-prompt on the next power or clock event.
+                    if desired && cfg!(feature = "local-session") {
+                        let mut cfg = self.config.lock().unwrap();
+                        let mut state = self.state.lock().unwrap();
+                        state.enabled = false;
+                        state.until = None;
+                        cfg.enabled = false;
+                        let _ = cfg.save(&self.config_path);
+                        desired = false;
+                        next = None;
                     }
                 }
+            }
+        } else if !desired && self.state.lock().unwrap().enabled {
+            applied.error = None;
+        }
+        if desired && applied.system {
+            // Authorization may outlast the original timer. Do not show or
+            // hold a session that already expired while the dialog was up.
+            let state = self.state.lock().unwrap();
+            if !should_prevent_sleep(&state, Local::now()) {
+                drop(state);
+                drop(applied);
+                self.reconcile();
+                return;
             }
         }
 
@@ -580,9 +657,8 @@ where
         // sessions alike. Explicit display-sleep calls on lid close remain a
         // separate battery-saving side effect.
         let pref = self.config.lock().unwrap().prevent_display_sleep;
-        let want_assertion = desired && pref;
-        let mut last_assert = self.last_assertion_held.lock().unwrap();
-        if *last_assert != want_assertion {
+        let want_assertion = desired && applied.system && pref;
+        if applied.display != want_assertion {
             let r = if want_assertion {
                 self.display.prevent_display_sleep()
             } else {
@@ -591,13 +667,21 @@ where
             match r {
                 Ok(()) => {
                     tracing::info!("reconcile: display_assertion_held = {want_assertion}");
-                    *last_assert = want_assertion;
+                    applied.display = want_assertion;
                 }
                 Err(e) => {
                     tracing::error!("display-assertion reconcile failed: {e}");
                 }
             }
         }
+
+        // A transient failure on expiry must not leave the Mac awake until
+        // the next unrelated hardware event.
+        if (!desired && applied.system) || (!want_assertion && applied.display) {
+            let retry = Local::now() + chrono::Duration::seconds(15);
+            next = Some(next.map_or(retry, |at| at.min(retry)));
+        }
+        let _ = self.timer.send(next);
     }
 }
 
@@ -611,11 +695,19 @@ mod tests {
     struct MockPower {
         prevent_calls: AtomicU32,
         allow_calls: AtomicU32,
+        refuse: AtomicBool,
+        interrupted: AtomicBool,
     }
     impl PowerController for MockPower {
         fn prevent_sleep(&self) -> Result<(), PlatformError> {
             self.prevent_calls.fetch_add(1, Ordering::SeqCst);
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(PlatformError::Native("Denied".into()));
+            }
             Ok(())
+        }
+        fn session_ended(&self) -> bool {
+            self.interrupted.load(Ordering::SeqCst)
         }
         fn allow_sleep(&self) -> Result<(), PlatformError> {
             self.allow_calls.fetch_add(1, Ordering::SeqCst);
@@ -765,6 +857,36 @@ mod tests {
         (rt, power, ps, disp, dir)
     }
 
+    #[cfg(feature = "local-session")]
+    #[test]
+    fn denied_or_interrupted_session_stays_off_until_reenabled() {
+        let (rt, power, _, display, dir) = fresh_runtime();
+        power.refuse.store(true, Ordering::SeqCst);
+        assert!(rt
+            .set_enabled(true, Some(Local::now() + chrono::Duration::minutes(30)))
+            .is_err());
+        rt.request_reconcile();
+        assert!(!rt.snapshot().enabled);
+        assert!(rt.snapshot().until.is_none());
+        assert!(!display.held.load(Ordering::SeqCst));
+        assert_eq!(power.prevent_calls.load(Ordering::SeqCst), 1);
+        assert!(rt.set_enabled(false, None).is_ok());
+        assert!(rt.applied.lock().unwrap().error.is_none());
+        power.refuse.store(false, Ordering::SeqCst);
+        rt.set_enabled(true, None).unwrap();
+        assert!(rt.snapshot().preventing_sleep_now);
+        power.interrupted.store(true, Ordering::SeqCst);
+        rt.request_reconcile();
+        assert!(!rt.snapshot().enabled);
+        assert!(!display.held.load(Ordering::SeqCst));
+        assert!(
+            !Config::load(&dir.path().join("config.toml"))
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(power.prevent_calls.load(Ordering::SeqCst), 2);
+    }
+
     // --- timer expiry -------------------------------------------------------
 
     #[test]
@@ -816,6 +938,160 @@ mod tests {
             .unwrap();
         assert!(rt.snapshot().preventing_sleep_now);
         assert_eq!(power.prevent_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn replacing_a_long_countdown_with_a_short_one_releases_without_hardware_events() {
+        let (rt, power, _ps, display, dir) = fresh_runtime();
+        let (tx, rx) = mpsc::channel();
+        rt.add_listener(Arc::new(move |snap| {
+            if !snap.enabled {
+                let _ = tx.send(snap.clone());
+            }
+        }));
+        rt.set_enabled(true, Some(Local::now() + chrono::Duration::hours(1)))
+            .unwrap();
+        rt.set_enabled(
+            true,
+            Some(Local::now() + chrono::Duration::milliseconds(300)),
+        )
+        .unwrap();
+
+        let expired = rx.recv_timeout(StdDuration::from_secs(5)).unwrap();
+        assert!(expired.until.is_none());
+        assert!(!expired.preventing_sleep_now);
+        assert_eq!(power.prevent_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(power.allow_calls.load(Ordering::SeqCst), 1);
+        assert!(!display.held.load(Ordering::SeqCst));
+        assert!(
+            !Config::load(&dir.path().join("config.toml"))
+                .unwrap()
+                .enabled
+        );
+    }
+
+    #[test]
+    fn timed_session_is_not_restored_as_indefinite_after_quit() {
+        let (rt, power, ps, display, dir) = fresh_runtime();
+        let path = dir.path().join("config.toml");
+        rt.set_enabled(true, None).unwrap();
+        let until = Local::now() + chrono::Duration::hours(2);
+        rt.set_enabled(true, Some(until)).unwrap();
+        rt.set_preferences(PrefsPatch {
+            battery_threshold_pct: Some(Some(20)),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt.snapshot().until, Some(until));
+        assert!(!Config::load(&path).unwrap().enabled);
+        rt.shutdown_cleanup();
+        rt.request_reconcile(); // a callback already in flight at quit
+        assert!(!display.held.load(Ordering::SeqCst));
+        let weak = Arc::downgrade(&rt);
+        drop(rt);
+        assert!(
+            weak.upgrade().is_none(),
+            "the timer must not retain the runtime"
+        );
+
+        let lid = Arc::new(MockLid::new(LidState::Open));
+        let next = StateRuntime::new(power.clone(), lid, ps, display, path).unwrap();
+        assert!(!next.snapshot().enabled);
+        assert_eq!(power.prevent_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stale_expiry_cannot_disable_a_replacement_or_indefinite_session() {
+        let (rt, power, _ps, _display, dir) = fresh_runtime();
+        let now = Local::now();
+        let later = now + chrono::Duration::hours(2);
+        rt.set_enabled(true, Some(now + chrono::Duration::hours(1)))
+            .unwrap();
+        rt.set_enabled(true, Some(later)).unwrap();
+        rt.request_reconcile(); // stale timeout re-reads the live deadline
+        assert_eq!(rt.snapshot().until, Some(later));
+        rt.set_enabled(true, None).unwrap();
+        rt.request_reconcile();
+        assert!(rt.snapshot().preventing_sleep_now);
+        assert!(rt.snapshot().until.is_none());
+        assert!(
+            Config::load(&dir.path().join("config.toml"))
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(power.allow_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn countdown_respects_schedule_and_low_battery() {
+        use openlid_core::mode::DaysOfWeek;
+        let (rt, power, ps, _display, _dir) = fresh_runtime();
+        let now = Local::now();
+        rt.set_preferences(PrefsPatch {
+            schedule: Some(Some(Schedule {
+                days: DaysOfWeek::all(),
+                start: (now + chrono::Duration::hours(1)).time(),
+                end: (now + chrono::Duration::hours(2)).time(),
+            })),
+            battery_threshold_pct: Some(Some(20)),
+            ..Default::default()
+        })
+        .unwrap();
+        let until = now + chrono::Duration::hours(3);
+        rt.set_enabled(true, Some(until)).unwrap();
+        assert!(!rt.snapshot().preventing_sleep_now);
+        assert_eq!(power.prevent_calls.load(Ordering::SeqCst), 0);
+        rt.set_preferences(PrefsPatch {
+            schedule: Some(None),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt.snapshot().until, Some(until));
+        assert!(rt.snapshot().preventing_sleep_now);
+        ps.fire(PowerSource::Battery { percent: 15 });
+        ps.fire(PowerSource::Ac);
+        assert!(!rt.snapshot().enabled);
+        assert!(rt.snapshot().until.is_none());
+        assert_eq!(power.allow_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn check_earliest_of_overnight_schedule_edge_or_one_shot_expiry() {
+        use chrono::{NaiveTime, TimeZone};
+        use openlid_core::mode::DaysOfWeek;
+        let now = Local.with_ymd_and_hms(2026, 1, 14, 23, 30, 0).unwrap();
+        let mut state = AppState {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(next_check(&state, now), None);
+        state.modifiers.schedule = Some(Schedule {
+            days: DaysOfWeek::all(),
+            start: NaiveTime::from_hms_opt(22, 0, 0).unwrap(),
+            end: NaiveTime::from_hms_opt(2, 0, 0).unwrap(),
+        });
+        let end = now + chrono::Duration::minutes(150);
+        assert_eq!(next_check(&state, now), Some(end));
+        assert_eq!(
+            next_check(&state, end),
+            Some(end + chrono::Duration::hours(20))
+        );
+        state.until = Some(now + chrono::Duration::minutes(10));
+        assert_eq!(next_check(&state, now), state.until);
+        state.enabled = false;
+        assert_eq!(next_check(&state, now), None);
+    }
+
+    #[test]
+    fn failed_config_save_does_not_prevent_cancelling_a_timer() {
+        let (rt, power, _ps, display, dir) = fresh_runtime();
+        rt.set_enabled(true, Some(Local::now() + chrono::Duration::hours(1)))
+            .unwrap();
+        std::fs::create_dir(dir.path().join("config.toml.tmp")).unwrap();
+        assert!(rt.set_enabled(false, None).is_err());
+        assert_eq!(power.allow_calls.load(Ordering::SeqCst), 1);
+        assert!(!display.held.load(Ordering::SeqCst));
+        assert!(rt.snapshot().until.is_none());
     }
 
     // --- battery threshold --------------------------------------------------
@@ -957,16 +1233,18 @@ mod tests {
         // Each `None` in the patch leaves the corresponding field untouched.
         let (rt, _power, _ps, _disp, _dir) = fresh_runtime();
         rt.set_preferences(PrefsPatch {
-            start_at_login: Some(true),
+            // Exercise a preference backed by a mock, not SMAppService.
+            prevent_display_sleep: Some(false),
             ..Default::default()
         })
         .unwrap();
         let snap1 = rt.snapshot();
-        assert!(snap1.start_at_login);
+        assert!(!snap1.prevent_display_sleep);
 
         // Patch with all-None should not alter prior settings.
         rt.set_preferences(PrefsPatch::default()).unwrap();
         let snap2 = rt.snapshot();
+        assert_eq!(snap2.prevent_display_sleep, snap1.prevent_display_sleep);
         assert_eq!(snap2.start_at_login, snap1.start_at_login);
         assert_eq!(snap2.activate_at_launch, snap1.activate_at_launch);
         assert_eq!(snap2.battery_threshold_pct, snap1.battery_threshold_pct);
@@ -1062,7 +1340,7 @@ mod tests {
         })
         .unwrap();
         rt.set_preferences(PrefsPatch {
-            start_at_login: Some(true),
+            activate_at_launch: Some(true),
             ..Default::default()
         })
         .unwrap();

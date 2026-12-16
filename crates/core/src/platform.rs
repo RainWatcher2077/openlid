@@ -1,3 +1,4 @@
+// Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 //! Platform-abstraction traits. macOS impls live in `crates/app/src/platform/macos/`.
 
 use crate::mode::{LidState, PowerSource};
@@ -10,6 +11,10 @@ pub type NetworkStateCallback = Arc<dyn Fn(bool) + Send + Sync + 'static>;
 pub trait PowerController: Send + Sync {
     fn prevent_sleep(&self) -> Result<(), PlatformError>;
     fn allow_sleep(&self) -> Result<(), PlatformError>;
+    /// Controllers backed by a temporary process can detect early termination.
+    fn session_ended(&self) -> bool {
+        false
+    }
 }
 
 pub trait LidObserver: Send + Sync {

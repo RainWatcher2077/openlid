@@ -1,7 +1,8 @@
+// Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 use crate::cli::{ConfigArg, ScheduleArg, UpdateArg};
 use crate::updater::{install_detect, installer, release, HOMEBREW_UPGRADE_COMMAND};
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Local, NaiveTime};
+use chrono::{DateTime, Duration, Local, NaiveDateTime, NaiveTime, TimeZone};
 use interprocess::local_socket::{
     traits::Stream as StreamTrait, GenericFilePath, Stream, ToFsName,
 };
@@ -75,6 +76,62 @@ pub fn on() -> Result<()> {
     print_set_result(set(true, None)?)
 }
 
+/// Each unit may occur once, in descending order. Validate the entire
+/// argument before sending a request, so a typo cannot replace a live timer.
+fn parse_duration(mut input: &str) -> Result<Duration> {
+    const INVALID: &str = "expected a positive duration such as 30m, 2h or 1h30m";
+    let mut seconds = 0u32;
+    for (unit, scale) in [('h', 3600), ('m', 60), ('s', 1)] {
+        if let Some((amount, rest)) = input.split_once(unit) {
+            anyhow::ensure!(amount.bytes().all(|b| b.is_ascii_digit()), INVALID);
+            let value = amount.parse::<u32>().context(INVALID)?;
+            seconds = value
+                .checked_mul(scale)
+                .and_then(|part| seconds.checked_add(part))
+                .context("duration is too long")?;
+            input = rest;
+        }
+    }
+    anyhow::ensure!(input.is_empty() && seconds > 0, INVALID);
+    Ok(Duration::seconds(i64::from(seconds)))
+}
+
+pub fn for_duration(input: &str) -> Result<()> {
+    let deadline = Local::now()
+        .checked_add_signed(parse_duration(input)?)
+        .context("duration is too long")?;
+    print_set_result(set(true, Some(deadline))?)
+}
+
+pub(crate) fn parse_until_at(now: DateTime<Local>, input: &str) -> Result<DateTime<Local>> {
+    const INVALID: &str = "expected HH:MM or YYYY-MM-DDTHH:MM";
+    let target = match input.len() {
+        5 => {
+            let time = NaiveTime::parse_from_str(input, "%H:%M").context(INVALID)?;
+            // Advance the calendar date before resolving the local offset.
+            // A day crossing a DST transition may be 23 or 25 hours long.
+            let mut date = now.date_naive();
+            if time <= now.time() {
+                date = date.succ_opt().context("date out of range")?;
+            }
+            date.and_time(time)
+        }
+        16 => NaiveDateTime::parse_from_str(input, "%Y-%m-%dT%H:%M").context(INVALID)?,
+        _ => return Err(anyhow!(INVALID)),
+    };
+    let deadline = Local
+        .from_local_datetime(&target)
+        .single()
+        .context("ambiguous or nonexistent local time")?;
+    anyhow::ensure!(deadline > now, "end time must be in the future");
+    Ok(deadline)
+}
+
+pub fn until(input: &str) -> Result<()> {
+    let deadline = parse_until_at(Local::now(), input)?;
+    print_set_result(set(true, Some(deadline))?)
+}
+
 pub fn off() -> Result<()> {
     print_set_result(send_request(
         ControlRequest::SetEnabled {
@@ -112,19 +169,24 @@ pub fn status(json: bool) -> Result<()> {
 
 fn format_status_human(s: &Snapshot) -> String {
     use std::fmt::Write;
-    let state_label = match (s.enabled, s.preventing_sleep_now) {
-        (false, _) => "OFF".to_string(),
-        (true, true) => {
-            if let Some(t) = s.until {
-                format!("ON until {} (preventing sleep now)", t.format("%H:%M"))
-            } else {
-                "ON (preventing sleep now)".to_string()
-            }
+    let state_label = if s.enabled {
+        let activity = if s.preventing_sleep_now {
+            "preventing sleep now"
+        } else {
+            "armed, idle"
+        };
+        match s.until {
+            Some(t) => format!("ON until {} ({activity})", t.format("%H:%M")),
+            None => format!("ON ({activity})"),
         }
-        (true, false) => "ON (armed, idle)".to_string(),
+    } else {
+        "OFF".to_string()
     };
     let mut out = String::new();
     writeln!(out, "Sleep prevention: {state_label}").unwrap();
+    if let openlid_core::ipc::control::HelperStatus::Error { message } = &s.helper {
+        writeln!(out, "Power control:    {message}").unwrap();
+    }
     writeln!(out, "Lid:              {:?}", s.lid).unwrap();
     writeln!(out, "Power:            {:?}", s.power).unwrap();
     if let Some(pct) = s.battery_threshold_pct {
@@ -550,6 +612,9 @@ pub fn update(arg: UpdateArg) -> Result<()> {
         return Ok(());
     }
 
+    if cfg!(feature = "local-session") {
+        return Err(anyhow!("Rebuild this fork from source to update. The upstream release replaces local features."));
+    }
     match decide_install_action(&method, arg.yes) {
         InstallAction::HomebrewAdvise => {
             if !arg.json {
@@ -665,9 +730,72 @@ fn install_update(release: &release::ReleaseInfo) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use openlid_core::ipc::control::HelperStatus;
     use openlid_core::mode::{LidState, Modifiers, PowerSource};
+
+    #[test]
+    fn durations_accept_single_and_compound_units() {
+        for (input, seconds) in [
+            ("30m", 1800),
+            ("2h", 7200),
+            ("1h30m", 5400),
+            ("1h0m5s", 3605),
+            ("15s", 15),
+        ] {
+            assert_eq!(parse_duration(input).unwrap(), Duration::seconds(seconds));
+        }
+    }
+
+    #[test]
+    fn durations_reject_zero_invalid_units_and_overflows() {
+        for input in [
+            "",
+            "0m",
+            "0h0m",
+            "+1h",
+            "-1m",
+            "1.5h",
+            "30",
+            "1h2",
+            "1h1h",
+            "30m2h",
+            "1d",
+            "4294967296s",
+            "4294967295h",
+            "1m4294967295s",
+        ] {
+            assert!(parse_duration(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn local_times_roll_to_the_next_day_but_explicit_dates_do_not() {
+        let now = Local.with_ymd_and_hms(2026, 12, 31, 12, 0, 0).unwrap();
+        for (input, year, month, day, hour, minute) in [
+            ("23:00", 2026, 12, 31, 23, 0),
+            ("12:00", 2027, 1, 1, 12, 0),
+            ("09:15", 2027, 1, 1, 9, 15),
+            ("2027-01-02T18:30", 2027, 1, 2, 18, 30),
+        ] {
+            assert_eq!(
+                parse_until_at(now, input).unwrap(),
+                Local
+                    .with_ymd_and_hms(year, month, day, hour, minute, 0)
+                    .unwrap()
+            );
+        }
+        for input in [
+            "",
+            "24:00",
+            "11:60",
+            "10:20:30",
+            "2026-12-31T12:00",
+            "2026-12-21T14:00",
+            "2027-02-29T16:00",
+        ] {
+            assert!(parse_until_at(now, input).is_err(), "{input:?}");
+        }
+    }
 
     // ─────────────────────────────────────────────────────────────────────
     // format_status_human — pure formatter
@@ -730,6 +858,8 @@ mod tests {
         s.preventing_sleep_now = false;
         let out = format_status_human(&s);
         assert!(out.contains("Sleep prevention: ON (armed, idle)"));
+        s.until = Some(Local.with_ymd_and_hms(2026, 5, 14, 22, 30, 0).unwrap());
+        assert!(format_status_human(&s).contains("ON until 22:30 (armed, idle)"));
     }
 
     #[test]

@@ -1,9 +1,13 @@
+# Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 [package]
 name = "openlid"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[features]
+local-session = []
 
 [[bin]]
 name = "openlid"

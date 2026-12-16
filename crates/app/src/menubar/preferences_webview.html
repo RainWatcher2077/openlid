@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- Modified in the RainWatcher2077 fork for countdowns, localization and local builds. -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -76,7 +77,6 @@
       grid-template-columns: 142px minmax(0, 1fr);
       width: 100vw;
       height: 100vh;
-      min-height: 590px;
       background: var(--window);
     }
 
@@ -118,6 +118,18 @@
 
     .panel.active {
       display: block;
+    }
+
+    :lang(zh-Hans) .panel h2 {
+      line-height: 1.35;
+    }
+
+    .language-select {
+      min-width: 155px;
+    }
+
+    .save-error {
+      color: var(--orange);
     }
 
     .panel h2 {
@@ -276,6 +288,11 @@
       outline: none;
     }
 
+    .number :focus-visible {
+      outline: 2px solid var(--blue);
+      outline-offset: -2px;
+    }
+
     .segmented {
       display: inline-grid;
       grid-template-columns: 1fr 1fr;
@@ -390,6 +407,18 @@
       margin-bottom: 3px;
       color: var(--summary-text-strong);
     }
+
+    .schedule .section {
+      padding: 11px 0;
+    }
+
+    .schedule .section:first-of-type {
+      padding-top: 0;
+    }
+
+    .schedule .section:last-child {
+      padding-bottom: 0;
+    }
     /* Dark mode. Shades tuned to macOS System Settings dark appearance.
        Only variables are overridden — every rule above already reads them. */
     @media (prefers-color-scheme: dark) {
@@ -426,11 +455,11 @@
   </style>
 </head>
 <body>
-  <main class="window" aria-label="OpenLid Preferences">
-    <nav class="sidebar" aria-label="Preference sections">
-      <button class="side-button active" type="button" data-panel-button="general">General</button>
-      <button class="side-button" type="button" data-panel-button="safeguards">Safeguards</button>
-      <button class="side-button" type="button" data-panel-button="schedule">Schedule</button>
+  <main class="window">
+    <nav class="sidebar">
+      <button class="side-button" type="button" data-panel-button="general"></button>
+      <button class="side-button" type="button" data-panel-button="safeguards"></button>
+      <button class="side-button" type="button" data-panel-button="schedule"></button>
     </nav>
     <div class="panels" id="panels"></div>
   </main>
@@ -438,10 +467,18 @@
   <script>
     const panels = document.getElementById("panels");
     const dayOrder = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-    const dayLabels = { mon: "Mo", tue: "Tu", wed: "We", thu: "Th", fri: "Fr", sat: "Sa", sun: "Su" };
+    const dayLabels = {
+      mon: ["Mo", "Monday", "周一"], tue: ["Tu", "Tuesday", "周二"],
+      wed: ["We", "Wednesday", "周三"], thu: ["Th", "Thursday", "周四"],
+      fri: ["Fr", "Friday", "周五"], sat: ["Sa", "Saturday", "周六"],
+      sun: ["Su", "Sunday", "周日"],
+    };
     let hydrating = false;
 
     const state = {
+      language: "system",
+      isZh: false,
+      languageError: false,
       panel: "general",
       timeFormat: "24",
       startAtLogin: true,
@@ -460,6 +497,38 @@
     function post(message) {
       if (hydrating) return;
       window.webkit?.messageHandlers?.openlid?.postMessage(JSON.stringify(message));
+    }
+
+    function tr(en, zh) {
+      return state.isZh ? zh : en;
+    }
+
+    function dayName(day, full = false) {
+      const [short, long, zh] = dayLabels[day];
+      return tr(full ? long : short, zh);
+    }
+
+    function updateLocale(locale, saved = true) {
+      state.language = locale.language;
+      state.isZh = locale.isZh;
+      state.languageError = !saved;
+      document.documentElement.lang = tr("en", "zh-Hans");
+      document.title = tr("OpenLid Preferences", "OpenLid 偏好设置");
+      document.querySelector("main").setAttribute("aria-label", document.title);
+      document.querySelector("nav").setAttribute("aria-label", tr("Preference sections", "设置分类"));
+      const sections = {
+        general: tr("General", "通用"),
+        safeguards: tr("Safeguards", "自动保护"),
+        schedule: tr("Schedule", "定时计划"),
+      };
+      document.querySelectorAll("[data-panel-button]").forEach((button) => {
+        button.textContent = sections[button.dataset.panelButton];
+      });
+    }
+
+    function applyLanguage(locale, saved) {
+      updateLocale(locale, saved);
+      render();
     }
 
     function pad(value) {
@@ -491,9 +560,10 @@
     function format12(minutes) {
       const hour24 = Math.floor(minutes / 60);
       const minute = minutes % 60;
-      const period = hour24 >= 12 ? "PM" : "AM";
+      const period = hour24 >= 12 ? tr("PM", "下午") : tr("AM", "上午");
       const hour12 = hour24 % 12 || 12;
-      return `${hour12}:${pad(minute)} ${period}`;
+      const time = `${hour12}:${pad(minute)}`;
+      return tr(`${time} ${period}`, `${period} ${time}`);
     }
 
     function displayTime(minutes) {
@@ -521,9 +591,6 @@
 
     function setPanel(panel) {
       state.panel = panel;
-      document.querySelectorAll("[data-panel-button]").forEach((button) => {
-        button.classList.toggle("active", button.dataset.panelButton === panel);
-      });
       render();
     }
 
@@ -620,16 +687,30 @@
       });
     }
 
-    function switchButton(key) {
-      return `<button class="switch ${state[key] ? "on" : ""}" type="button" aria-pressed="${state[key]}" onclick="toggle('${key}')"></button>`;
+    function switchRow(key, label, help, card = false) {
+      const tag = card ? "h3" : "div";
+      return `
+        <div class="row">
+          <div>
+            <${tag} class="label" id="${key}Label">${label}</${tag}>
+            <div class="help" id="${key}Help">${help}</div>
+          </div>
+          <button id="${key}" class="switch ${state[key] ? "on" : ""}" type="button"
+            role="switch" aria-checked="${state[key]}" aria-labelledby="${key}Label"
+            aria-describedby="${key}Help" onclick="toggle('${key}')"></button>
+        </div>
+      `;
     }
 
-    function numberControl(key, min, max) {
+    function numberControl(key, label, min, max) {
       return `
         <span class="number">
-          <button type="button" onclick="stepNumber('${key}', -1, ${min}, ${max})">-</button>
-          <input value="${state[key]}" inputmode="numeric" onchange="setNumber('${key}', this.value, ${min}, ${max})">
-          <button type="button" onclick="stepNumber('${key}', 1, ${min}, ${max})">+</button>
+          <button type="button" id="${key}Down" aria-label="${tr("Decrease ", "降低")}${label}"
+            onclick="stepNumber('${key}', -1, ${min}, ${max})">−</button>
+          <input id="${key}" value="${state[key]}" inputmode="numeric" aria-label="${label}"
+            onchange="setNumber('${key}', this.value, ${min}, ${max})">
+          <button type="button" id="${key}Up" aria-label="${tr("Increase ", "提高")}${label}"
+            onclick="stepNumber('${key}', 1, ${min}, ${max})">+</button>
         </span>
       `;
     }
@@ -637,36 +718,36 @@
     function timePicker(which, minutes) {
       const hour24 = Math.floor(minutes / 60);
       const minute = minutes % 60;
-      if (state.timeFormat === "24") {
-        return `
-          <div class="time-parts">
-            <select aria-label="${which} hour" onchange="setTimePart('${which}', 'hour', this.value)">${hourOptions24(hour24)}</select>
-            <span>:</span>
-            <select aria-label="${which} minute" onchange="setTimePart('${which}', 'minute', this.value)">${minuteOptions(minute)}</select>
-          </div>
-        `;
-      }
-
-      const period = hour24 >= 12 ? "PM" : "AM";
-      const hour12 = hour24 % 12 || 12;
+      const is12 = state.timeFormat === "12";
+      const label = which === "start" ? tr("Start", "开始") : tr("End", "结束");
+      const period = `
+        <select class="period-select" id="${which}Period" aria-label="${label}${tr(" period", "时段")}"
+          onchange="setTimePart('${which}', 'period', this.value)">
+          <option value="AM" ${hour24 < 12 ? "selected" : ""}>${tr("AM", "上午")}</option>
+          <option value="PM" ${hour24 >= 12 ? "selected" : ""}>${tr("PM", "下午")}</option>
+        </select>`;
       return `
         <div class="time-parts">
-          <select aria-label="${which} hour" onchange="setTimePart('${which}', 'hour', this.value)">${hourOptions12(hour12)}</select>
-          <span>:</span>
-          <select aria-label="${which} minute" onchange="setTimePart('${which}', 'minute', this.value)">${minuteOptions(minute)}</select>
-          <select class="period-select" aria-label="${which} period" onchange="setTimePart('${which}', 'period', this.value)">
-            <option value="AM" ${period === "AM" ? "selected" : ""}>AM</option>
-            <option value="PM" ${period === "PM" ? "selected" : ""}>PM</option>
+          ${is12 && state.isZh ? period : ""}
+          <select id="${which}Hour" aria-label="${label}${tr(" hour", "时间（小时）")}"
+            onchange="setTimePart('${which}', 'hour', this.value)">
+            ${is12 ? hourOptions12(hour24 % 12 || 12) : hourOptions24(hour24)}
           </select>
+          <span aria-hidden="true">:</span>
+          <select id="${which}Minute" aria-label="${label}${tr(" minute", "时间（分钟）")}"
+            onchange="setTimePart('${which}', 'minute', this.value)">${minuteOptions(minute)}</select>
+          ${is12 && !state.isZh ? period : ""}
         </div>
       `;
     }
 
     function dayButtons() {
       return `
-        <div class="days">
+        <div class="days" role="group" aria-labelledby="daysLabel">
           ${dayOrder.map((day) => `
-            <button class="day ${state.days.includes(day) ? "" : "off"}" type="button" onclick="toggleDay('${day}')">${dayLabels[day]}</button>
+            <button class="day ${state.days.includes(day) ? "" : "off"}" type="button" id="${day}"
+              aria-pressed="${state.days.includes(day)}" aria-label="${dayName(day, true)}"
+              onclick="toggleDay('${day}')">${dayName(day)}</button>
           `).join("")}
         </div>
       `;
@@ -675,25 +756,30 @@
     function generalPanel() {
       return `
         <section class="panel active">
-          <h2>General</h2>
-          <p class="panel-copy">Core startup and display behavior.</p>
+          <h2>${tr("General", "通用")}</h2>
+          <p class="panel-copy">${tr("Choose startup, display and language settings.", "设置启动方式、屏幕行为和界面语言。")}</p>
           <div class="section">
-            <p class="section-title">Launch</p>
-            <div class="row">
-              <div><div class="label">Start OpenLid at login</div><div class="help">Open automatically when you sign in.</div></div>
-              ${switchButton("startAtLogin")}
-            </div>
-            <div class="row">
-              <div><div class="label">Activate at launch</div><div class="help">Turn sleep prevention on whenever OpenLid starts.</div></div>
-              ${switchButton("activateAtLaunch")}
-            </div>
+            <p class="section-title">${tr("Launch", "启动")}</p>
+            ${switchRow("startAtLogin", tr("Start OpenLid at login", "登录时打开 OpenLid"),
+              tr("Open automatically when you sign in.", "登录 Mac 时自动启动应用。"))}
+            ${switchRow("activateAtLaunch", tr("Activate at launch", "启动时防止睡眠"),
+              tr("Start without a timer. Otherwise, restore the last setting, except timers.", "每次打开时不限时防睡眠。关闭后恢复上次的开关状态，倒计时除外。"))}
           </div>
           <div class="section">
-            <p class="section-title">Display</p>
+            <p class="section-title">${tr("Display", "显示器")}</p>
+            ${switchRow("preventDisplaySleep", tr("Keep display awake", "保持屏幕常亮"),
+              tr("Turn this off to allow idle dimming and screen lock while the Mac stays awake.", "关闭此选项后，屏幕仍可自动变暗和锁定，Mac 也能合盖运行。"))}
+          </div>
+          <div class="section">
             <div class="row">
-              <div><div class="label">Keep display awake</div><div class="help">Avoid idle dimming and screen lock while OpenLid is active.</div></div>
-              ${switchButton("preventDisplaySleep")}
+              <label class="label" for="language">${tr("Language", "界面语言")}</label>
+              <select class="language-select" id="language" onchange="chooseLanguage(this.value)">
+                <option value="system" ${state.language === "system" ? "selected" : ""}>${tr("Follow System", "跟随系统")}</option>
+                <option lang="zh-Hans" value="zh-Hans" ${state.language === "zh-Hans" ? "selected" : ""}>简体中文</option>
+                <option lang="en" value="en" ${state.language === "en" ? "selected" : ""}>English</option>
+              </select>
             </div>
+            ${state.languageError ? `<div class="save-error" role="alert">${tr("Couldn’t save the language. Try again.", "无法保存语言设置，请重试。")}</div>` : ""}
           </div>
         </section>
       `;
@@ -702,59 +788,76 @@
     function safeguardsPanel() {
       return `
         <section class="panel active">
-          <h2>Safeguards</h2>
-          <p class="panel-copy">Automatic turn-off rules for low battery and travel scenarios.</p>
+          <h2>${tr("Safeguards", "自动保护")}</h2>
+          <p class="panel-copy">${tr("Choose when to allow normal sleep again.", "设置何时自动恢复正常睡眠。")}</p>
           <div class="card ${state.batteryEnabled ? "active" : ""}">
-            <div class="row">
-              <div><h3>Low battery</h3><p>Turn OpenLid off before battery drain becomes risky.</p></div>
-              ${switchButton("batteryEnabled")}
+            ${switchRow("batteryEnabled", tr("Low battery", "低电量保护"),
+              tr("Allow sleep when the battery falls below your threshold.", "使用电池供电时，电量低于设定值就允许 Mac 睡眠。"), true)}
+            <div class="controls ${state.batteryEnabled ? "" : "disabled"}">
+              <span>${tr("Turn off below", "电量低于")}</span>
+              ${numberControl("batteryPct", tr("battery threshold (%)", "电量阈值（百分比）"), 1, 100)}
+              <span>${tr("%", "% 时允许睡眠")}</span>
             </div>
-            <div class="controls ${state.batteryEnabled ? "" : "disabled"}"><span>Turn off below</span>${numberControl("batteryPct", 1, 100)}<span>%</span></div>
           </div>
           <div class="card ${state.transitEnabled ? "active" : ""}">
-            <div class="row">
-              <div><h3>In transit</h3><p>Disarm if the laptop is likely packed away: lid closed, on battery, no display, no network.</p></div>
-              ${switchButton("transitEnabled")}
+            ${switchRow("transitEnabled", tr("In transit", "外出携带"),
+              tr("When the lid is closed on battery with no external display, allow sleep after a network loss if the Mac is idle.",
+                "合盖后，如果使用电池供电、没有外接显示器且网络已断开，Mac 空闲时就会恢复正常睡眠。"), true)}
+            <div class="controls ${state.transitEnabled ? "" : "disabled"}">
+              <span>${tr("After", "断网")}</span>
+              ${numberControl("transitMinutes", tr("offline duration (minutes)", "断网时长（分钟）"), 1, 120)}
+              <span>${tr("minutes with no network", "分钟后允许睡眠")}</span>
             </div>
-            <div class="controls ${state.transitEnabled ? "" : "disabled"}"><span>After</span>${numberControl("transitMinutes", 1, 120)}<span>minutes with no network</span></div>
           </div>
         </section>
       `;
     }
 
+    function scheduleSummary() {
+      const start = displayTime(state.startMinutes);
+      const end = displayTime(state.endMinutes);
+      const days = state.days.length === 7 ? tr("Every day", "每天")
+        : state.days.map((day) => dayName(day)).join(tr(", ", "、"));
+      const overnight = state.endMinutes < state.startMinutes;
+      return tr(`${days}, ${start} to ${end}${overnight ? " the next day" : ""}`,
+        `${days} ${start} 至${overnight ? "次日" : ""} ${end}`);
+    }
+
     function schedulePanel() {
+      const section = state.scheduleEnabled ? "section" : "section disabled";
       return `
-        <section class="panel active">
-          <h2>Schedule</h2>
-          <p class="panel-copy">Constrain OpenLid to recurring active hours. Changes save automatically as you edit.</p>
+        <section class="panel active schedule">
+          <h2>${tr("Schedule", "定时计划")}</h2>
+          <p class="panel-copy">${tr("Choose when to prevent sleep each week. Changes save automatically.", "按周设置防止睡眠的时段。更改会自动保存。")}</p>
           <div class="section">
-            <div class="row">
-              <div><div class="label">Active only during scheduled hours</div><div class="help">Outside this window, OpenLid allows normal sleep.</div></div>
-              ${switchButton("scheduleEnabled")}
+            ${switchRow("scheduleEnabled", tr("Active only during scheduled hours", "仅在指定时段防止睡眠"),
+              tr("Outside this window, OpenLid allows normal sleep.", "其他时间允许 Mac 正常睡眠。"))}
+          </div>
+          <div class="${section}">
+            <p class="section-title" id="formatLabel">${tr("Time format", "时间格式")}</p>
+            <div class="segmented" role="group" aria-labelledby="formatLabel">
+              ${["24", "12"].map((format) => `
+                <button class="segment ${state.timeFormat === format ? "active" : ""}" type="button"
+                  id="format${format}" aria-pressed="${state.timeFormat === format}" onclick="setTimeFormat('${format}')">
+                  ${format === "24" ? tr("24-hour", "24 小时制") : tr("AM/PM", "12 小时制")}
+                </button>`).join("")}
             </div>
           </div>
-          <div class="section ${state.scheduleEnabled ? "" : "disabled"}">
-            <p class="section-title">Time format</p>
-            <div class="segmented" role="group" aria-label="Time format">
-              <button class="segment ${state.timeFormat === "24" ? "active" : ""}" type="button" onclick="setTimeFormat('24')">24-hour</button>
-              <button class="segment ${state.timeFormat === "12" ? "active" : ""}" type="button" onclick="setTimeFormat('12')">AM/PM</button>
-            </div>
-          </div>
-          <div class="section ${state.scheduleEnabled ? "" : "disabled"}">
-            <p class="section-title">Active window</p>
+          <div class="${section}">
+            <p class="section-title">${tr("Active window", "生效时段")}</p>
             <div class="time-grid">
-              <label>From</label>
+              <label for="startHour">${tr("From", "开始时间")}</label>
               ${timePicker("start", state.startMinutes)}
-              <label>To</label>
+              <label for="endHour">${tr("To", "结束时间")}</label>
               ${timePicker("end", state.endMinutes)}
             </div>
-            <div class="summary-box">
-              <strong>Current schedule</strong>
-              ${displayTime(state.startMinutes)} to ${displayTime(state.endMinutes)} on ${state.days.map((day) => dayLabels[day]).join(", ")}
+            <div class="summary-box" aria-live="polite">
+              <strong>${tr("Current schedule", "当前计划")}</strong>
+              ${scheduleSummary()}
             </div>
           </div>
-          <div class="section ${state.scheduleEnabled ? "" : "disabled"}">
-            <p class="section-title">Days</p>
+          <div class="${section}">
+            <p class="section-title" id="daysLabel">${tr("Days", "每周重复")}</p>
             ${dayButtons()}
           </div>
         </section>
@@ -762,14 +865,25 @@
     }
 
     function render() {
+      const focusId = panels.contains(document.activeElement) ? document.activeElement.id : null;
+      document.querySelectorAll("[data-panel-button]").forEach((button) => {
+        const current = button.dataset.panelButton === state.panel;
+        button.classList.toggle("active", current);
+        button.setAttribute("aria-current", current ? "page" : "false");
+      });
       panels.innerHTML =
         state.panel === "safeguards" ? safeguardsPanel() :
         state.panel === "schedule" ? schedulePanel() :
         generalPanel();
+      panels.querySelectorAll(".disabled :is(button, input, select)").forEach((control) => {
+        control.disabled = true;
+      });
+      if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
     }
 
-    function applySnapshot(snapshot) {
+    function applySnapshot(snapshot, locale = state) {
       hydrating = true;
+      updateLocale(locale);
       state.startAtLogin = Boolean(snapshot.startAtLogin);
       state.activateAtLaunch = Boolean(snapshot.activateAtLaunch);
       state.preventDisplaySleep = Boolean(snapshot.preventDisplaySleep);
@@ -793,10 +907,22 @@
       button.addEventListener("click", () => setPanel(button.dataset.panelButton));
     });
 
-    render();
-    window.OpenLidPreferences = { applySnapshot };
-    window.addEventListener("DOMContentLoaded", () => post({ type: "ready" }));
-    post({ type: "ready" });
+    function chooseLanguage(code) {
+      if (window.webkit?.messageHandlers?.openlid) {
+        post({ type: "language", code });
+      } else {
+        // Standalone HTML preview. The bundled app always resolves this in Rust.
+        const isZh = code === "system" ? /^zh(-|$)/i.test(navigator.language) : code === "zh-Hans";
+        applyLanguage({ language: code, isZh }, true);
+      }
+    }
+
+    window.OpenLidPreferences = { applySnapshot, applyLanguage };
+    if (window.webkit?.messageHandlers?.openlid) {
+      post({ type: "ready" });
+    } else {
+      chooseLanguage("system");
+    }
   </script>
 </body>
 </html>

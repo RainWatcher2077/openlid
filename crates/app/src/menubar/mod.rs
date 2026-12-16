@@ -1,9 +1,11 @@
+// Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 //! Menu-bar role entry point and `MenuActions` glue.
 //!
 //! `run()` initialises NSApplication in accessory mode, builds the platform
 //! traits (lid, power source, display, helper-backed power controller), wires
 //! up the state runtime and the control-socket server, then constructs the
 //! `NSStatusItem` UI and pumps the AppKit event loop.
+mod countdown;
 mod icons;
 mod menu;
 mod preferences;
@@ -11,6 +13,7 @@ mod status_item;
 
 use crate::control_server;
 use crate::helper_client::{HelperClient, HelperPowerController};
+use crate::i18n::{is_zh, tr};
 use crate::platform::macos::{
     display::MacDisplayController, lid_monitor::MacLidMonitor, network_monitor::MacNetworkMonitor,
     power_source::MacPowerSourceMonitor,
@@ -48,6 +51,14 @@ pub fn run() -> Result<()> {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
+    if cfg!(feature = "local-session") {
+        return run_app(
+            mtm,
+            Arc::new(crate::local_session::LocalSession::default()),
+            None,
+        );
+    }
+
     // Helper auto-registration via SMAppService. Best-effort: failure here
     // is user-actionable (e.g., the .app isn't in /Applications, or the
     // build wasn't signed with a Developer ID), but the menubar should
@@ -70,12 +81,19 @@ pub fn run() -> Result<()> {
 
     try_register_helper(&recovery);
 
-    // Platform impls.
+    let client = Arc::new(HelperClient::new()?);
+    let power = Arc::new(HelperPowerController::new(client, recovery.clone()));
+    run_app(mtm, power, Some(recovery))
+}
+
+fn run_app<P: PowerController + 'static>(
+    mtm: MainThreadMarker,
+    power: Arc<P>,
+    recovery: Option<Arc<crate::recovery::HelperRecoverySurface>>,
+) -> Result<()> {
     let lid = Arc::new(MacLidMonitor::start()?);
     let ps = Arc::new(MacPowerSourceMonitor::start()?);
     let display = Arc::new(MacDisplayController::new());
-    let client = Arc::new(HelperClient::new()?);
-    let power = Arc::new(HelperPowerController::new(client, recovery.clone()));
     // Reachability monitor. Held for app lifetime. Best-effort:
     // failure here just logs and continues with the in-transit
     // detector effectively disabled (the runtime never receives
@@ -102,7 +120,7 @@ pub fn run() -> Result<()> {
     // Let the bounded approval follow-up nudge the runtime to re-attempt
     // the helper after the user approves it in System Settings. Weak ref
     // so the recovery surface never keeps the runtime alive.
-    {
+    if let Some(recovery) = recovery {
         let weak = Arc::downgrade(&runtime);
         recovery.set_reconcile_callback(Arc::new(move || {
             if let Some(rt) = weak.upgrade() {
@@ -169,7 +187,7 @@ pub fn run() -> Result<()> {
 
     // Run the event loop. This returns when -[NSApplication terminate:]
     // is invoked (from the Quit menu item).
-    app.run();
+    NSApplication::sharedApplication(mtm).run();
 
     // Best-effort socket cleanup on the way out.
     if let Ok(p) = control_server::control_socket_path() {
@@ -361,11 +379,36 @@ where
         self.refresh();
     }
 
+    fn start_countdown(&self, tag: isize) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let deadline = match tag {
+            0 => None,
+            countdown::CUSTOM | countdown::UNTIL => {
+                let Some(at) = countdown::prompt(mtm, tag == countdown::UNTIL) else {
+                    return;
+                };
+                Some(at)
+            }
+            1..=10080 => Some(chrono::Local::now() + chrono::Duration::minutes(tag as i64)),
+            _ => return,
+        };
+        if let Err(e) = self.runtime.set_enabled(true, deadline) {
+            tracing::error!("countdown failed: {e:#}");
+        }
+        self.refresh();
+    }
+
     fn show_menu(&self) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
         if let Some(ui) = self.ui.get() {
+            if cfg!(feature = "local-session") && self.runtime.snapshot().preventing_sleep_now {
+                self.runtime.request_reconcile();
+            }
+            ui.refresh(&self.runtime.snapshot(), mtm);
             ui.show_menu(mtm);
         }
     }
@@ -436,6 +479,17 @@ where
     S: PowerSourceMonitor + Send + Sync + 'static,
     D: DisplayController + Send + Sync + 'static,
 {
+    fn set_language(&self, code: &str) -> bool {
+        if !crate::i18n::set_language(code) {
+            return false;
+        }
+        if !cfg!(feature = "local-session") {
+            crate::notify::refresh_language();
+        }
+        self.refresh();
+        true
+    }
+
     fn set_start_at_login(&self, enabled: bool) {
         let patch = PrefsPatch {
             start_at_login: Some(enabled),
@@ -549,7 +603,10 @@ fn update_check_for_menubar() -> UpdateCheckOutcome {
         Ok(r) => r,
         Err(e) => {
             return UpdateCheckOutcome::Error {
-                message: format!("Couldn't reach the update server: {e:#}"),
+                message: format!(
+                    "{} · {e:#}",
+                    tr("Couldn't reach the update server", "无法连接更新服务器")
+                ),
             };
         }
     };
@@ -557,7 +614,10 @@ fn update_check_for_menubar() -> UpdateCheckOutcome {
         Ok(v) => v,
         Err(e) => {
             return UpdateCheckOutcome::Error {
-                message: format!("Couldn't parse the latest version: {e:#}"),
+                message: format!(
+                    "{} · {e:#}",
+                    tr("Couldn't parse the latest version", "无法读取最新版本号")
+                ),
             };
         }
     };
@@ -565,7 +625,10 @@ fn update_check_for_menubar() -> UpdateCheckOutcome {
         Ok(v) => v.to_string(),
         Err(e) => {
             return UpdateCheckOutcome::Error {
-                message: format!("Couldn't parse the current version: {e:#}"),
+                message: format!(
+                    "{} · {e:#}",
+                    tr("Couldn't parse the current version", "无法读取当前版本号")
+                ),
             };
         }
     };
@@ -573,12 +636,20 @@ fn update_check_for_menubar() -> UpdateCheckOutcome {
         Ok(s) => s.to_string(),
         Err(e) => {
             return UpdateCheckOutcome::Error {
-                message: format!("Couldn't parse the release tag: {e:#}"),
+                message: format!(
+                    "{} · {e:#}",
+                    tr("Couldn't parse the release tag", "无法读取发布标签")
+                ),
             };
         }
     };
     if !available {
         return UpdateCheckOutcome::UpToDate { current };
+    }
+    if cfg!(feature = "local-session") {
+        return UpdateCheckOutcome::DevBuildRefused {
+            path: std::env::current_exe().unwrap_or_default(),
+        };
     }
     match install_detect::detect() {
         install_detect::InstallMethod::Homebrew => UpdateCheckOutcome::HomebrewUpdate { latest },
@@ -603,65 +674,91 @@ fn show_update_alert(outcome: UpdateCheckOutcome) {
 
     match outcome {
         UpdateCheckOutcome::UpToDate { current } => {
-            alert.setMessageText(&NSString::from_str("OpenLid is up to date"));
-            alert.setInformativeText(&NSString::from_str(&format!(
-                "You're on the latest version (v{current})."
+            alert.setMessageText(&NSString::from_str(tr(
+                "OpenLid is up to date",
+                "OpenLid 已是最新版本",
             )));
-            alert.addButtonWithTitle(&NSString::from_str("OK"));
+            alert.setInformativeText(&NSString::from_str(&format!(
+                "{} v{current}",
+                tr("Current upstream base", "当前上游基础版本")
+            )));
+            alert.addButtonWithTitle(&NSString::from_str(tr("OK", "好")));
             alert.runModal();
         }
         UpdateCheckOutcome::HomebrewUpdate { latest } => {
-            alert.setMessageText(&NSString::from_str(&format!("Update available: v{latest}")));
+            alert.setMessageText(&NSString::from_str(&format!(
+                "{} v{latest}",
+                tr("Upstream update available", "发现上游新版本")
+            )));
             alert.setInformativeText(&NSString::from_str(&format!(
-                "This is a Homebrew install. To update, run:\n\n  {}",
+                "{}\n\n  {}",
+                tr("Homebrew installs the upstream build. It will replace this fork and its custom features.",
+                   "通过 Homebrew 更新会将此版本替换为上游原版，可能失去倒计时和中文界面。"),
                 crate::updater::HOMEBREW_UPGRADE_COMMAND
             )));
-            alert.addButtonWithTitle(&NSString::from_str("OK"));
+            alert.addButtonWithTitle(&NSString::from_str(tr("OK", "好")));
             alert.runModal();
         }
         UpdateCheckOutcome::DevBuildRefused { path } => {
-            alert.setMessageText(&NSString::from_str("Dev build detected"));
+            alert.setMessageText(&NSString::from_str(tr(
+                "Dev build detected",
+                "当前为开发版本",
+            )));
             alert.setInformativeText(&NSString::from_str(&format!(
-                "OpenLid is running from {} -- the updater refuses to \
-                 replace a dev build. Rebuild from source instead.",
+                "{}\n\n{}",
+                tr(
+                    "Rebuild from source to update this development build.",
+                    "请从源码重新构建以更新此开发版本。"
+                ),
                 path.display()
             )));
-            alert.addButtonWithTitle(&NSString::from_str("OK"));
+            alert.addButtonWithTitle(&NSString::from_str(tr("OK", "好")));
             alert.runModal();
         }
         UpdateCheckOutcome::Error { message } => {
             alert.setAlertStyle(NSAlertStyle::Warning);
-            alert.setMessageText(&NSString::from_str("Update check failed"));
+            alert.setMessageText(&NSString::from_str(tr(
+                "Update check failed",
+                "检查更新失败",
+            )));
             alert.setInformativeText(&NSString::from_str(&message));
-            alert.addButtonWithTitle(&NSString::from_str("OK"));
+            alert.addButtonWithTitle(&NSString::from_str(tr("OK", "好")));
             alert.runModal();
         }
         UpdateCheckOutcome::ManualUpdate { latest, release } => {
-            alert.setMessageText(&NSString::from_str(&format!("Update available: v{latest}")));
+            alert.setMessageText(&NSString::from_str(&format!(
+                "{} v{latest}",
+                tr("Upstream update available", "发现上游新版本")
+            )));
             // Trim release notes to a manageable size for the alert
             // info pane. NSAlert grows tall with long text; ~600 chars
             // keeps it screen-friendly.
             let notes = release.body.chars().take(600).collect::<String>();
+            let warning = tr(
+                "Installing the upstream app replaces this fork. Countdown and Chinese UI may be lost.",
+                "安装上游原版会覆盖当前分支的应用，可能失去倒计时和中文界面。");
             let info = if notes.is_empty() {
-                "Install the new version? Your settings will be preserved.".to_string()
+                warning.to_owned()
             } else {
-                format!(
-                    "Release notes:\n\n{notes}\n\nInstall the new version? \
-                     Your settings will be preserved."
-                )
+                let label = if is_zh() {
+                    "版本说明"
+                } else {
+                    "Release notes"
+                };
+                format!("{warning}\n\n{label}\n{notes}")
             };
             alert.setInformativeText(&NSString::from_str(&info));
-            alert.addButtonWithTitle(&NSString::from_str("Install Now"));
-            alert.addButtonWithTitle(&NSString::from_str("Later"));
+            alert.addButtonWithTitle(&NSString::from_str(tr("Install Now", "安装原版")));
+            alert.addButtonWithTitle(&NSString::from_str(tr("Later", "稍后")));
             let response = alert.runModal();
             // NSAlertFirstButtonReturn is 1000; first button is "Install Now".
             if response == 1000 {
                 if let Err(e) = run_manual_install_from_menubar(&release) {
                     let err_alert = NSAlert::new(mtm);
                     err_alert.setAlertStyle(NSAlertStyle::Critical);
-                    err_alert.setMessageText(&NSString::from_str("Install failed"));
+                    err_alert.setMessageText(&NSString::from_str(tr("Install failed", "安装失败")));
                     err_alert.setInformativeText(&NSString::from_str(&format!("{e:#}")));
-                    err_alert.addButtonWithTitle(&NSString::from_str("OK"));
+                    err_alert.addButtonWithTitle(&NSString::from_str(tr("OK", "好")));
                     err_alert.runModal();
                 }
             }

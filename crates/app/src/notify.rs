@@ -1,3 +1,4 @@
+// Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 //! User-facing banner notifications for helper recovery.
 //!
 //! When the privileged helper isn't `Enabled`, macOS requires a *manual*
@@ -10,6 +11,7 @@
 //! and rate-limiting that drive it live in `crate::recovery` and are
 //! unit-tested there.
 
+use crate::i18n::tr;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
@@ -131,10 +133,14 @@ pub fn install(on_tap: Arc<dyn Fn() + Send + Sync>) -> Retained<NotifyDelegate> 
     delegate
 }
 
+pub(crate) fn refresh_language() {
+    register_category(&UNUserNotificationCenter::currentNotificationCenter());
+}
+
 fn register_category(center: &UNUserNotificationCenter) {
     let action = UNNotificationAction::actionWithIdentifier_title_options(
         ns_string!(ACTION_OPEN_SETTINGS),
-        ns_string!("Open System Settings"),
+        &NSString::from_str(tr("Open System Settings", "打开系统设置")),
         UNNotificationActionOptions::Foreground,
     );
     let actions = NSArray::from_slice(&[&*action]);
@@ -167,8 +173,14 @@ fn request_authorization(center: &UNUserNotificationCenter) {
 pub fn post_approval() {
     post(
         REQUEST_ID_APPROVAL,
-        "OpenLid isn't keeping your Mac awake",
-        "Approve OpenLid in System Settings \u{2192} Login Items so it can prevent sleep.",
+        tr(
+            "OpenLid isn't keeping your Mac awake",
+            "OpenLid 尚未阻止 Mac 睡眠",
+        ),
+        tr(
+            "Approve OpenLid in System Settings \u{2192} Login Items so it can prevent sleep.",
+            "请前往“系统设置 → 通用 → 登录项与扩展”，允许 OpenLid 在后台运行。",
+        ),
         true,
     );
 }
@@ -178,8 +190,14 @@ pub fn post_approval() {
 pub fn post_not_found() {
     post(
         REQUEST_ID_NOT_FOUND,
-        "OpenLid can't install its helper",
-        "Move OpenLid into the Applications folder, then reopen it.",
+        tr(
+            "OpenLid can't install its helper",
+            "OpenLid 无法安装辅助程序",
+        ),
+        tr(
+            "Move OpenLid into the Applications folder, then reopen it.",
+            "请将 OpenLid 移至“应用程序”文件夹，然后重新打开。",
+        ),
         false,
     );
 }

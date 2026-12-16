@@ -1,8 +1,11 @@
+// Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 mod cli;
 mod control_server;
 mod helper_client;
 mod helper_installer;
+mod i18n;
 mod launch_at_login;
+mod local_session;
 mod main_thread;
 mod menubar;
 mod notify;

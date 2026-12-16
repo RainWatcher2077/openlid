@@ -1,3 +1,4 @@
+// Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 //! WebView-backed macOS Preferences window.
 //!
 //! The visible preferences surface is bundled HTML/CSS/JS rendered in a
@@ -5,13 +6,14 @@
 //! the persistence boundary: JavaScript sends typed JSON messages to
 //! `PrefsHandler`, which translates them into calls on `PrefsActions`.
 
+use crate::i18n;
 use chrono::{NaiveTime, Timelike};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 use openlid_core::ipc::control::Snapshot;
 use openlid_core::mode::{DaysOfWeek, Schedule};
@@ -27,6 +29,8 @@ const PREFERENCES_HTML: &str = include_str!("preferences_webview.html");
 /// Operations the preferences UI can invoke. Implemented over `RuntimeActions`
 /// by the outer module so this file stays free of `StateRuntime`'s generics.
 pub trait PrefsActions: Send + Sync {
+    /// Persist the selected language and refresh the menu bar.
+    fn set_language(&self, code: &str) -> bool;
     fn set_start_at_login(&self, enabled: bool);
     fn set_activate_at_launch(&self, enabled: bool);
     fn set_battery_threshold(&self, pct: Option<u8>);
@@ -50,6 +54,9 @@ const DEFAULT_SCHEDULE_END: (u32, u32) = (17, 0);
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum WebPrefsMessage {
     Ready,
+    Language {
+        code: String,
+    },
     StartAtLogin {
         enabled: bool,
     },
@@ -102,10 +109,22 @@ struct WebScheduleSetting {
     days: Vec<&'static str>,
 }
 
-fn apply_web_message(actions: &dyn PrefsActions, json: &str) -> anyhow::Result<()> {
+#[derive(Debug, PartialEq)]
+enum WebReply {
+    None,
+    Snapshot,
+    Language { saved: bool },
+}
+
+fn apply_web_message(actions: &dyn PrefsActions, json: &str) -> anyhow::Result<WebReply> {
     let message: WebPrefsMessage = serde_json::from_str(json)?;
     match message {
-        WebPrefsMessage::Ready => {}
+        WebPrefsMessage::Ready => return Ok(WebReply::Snapshot),
+        WebPrefsMessage::Language { code } => {
+            let saved =
+                matches!(code.as_str(), "system" | "en" | "zh-Hans") && actions.set_language(&code);
+            return Ok(WebReply::Language { saved });
+        }
         WebPrefsMessage::StartAtLogin { enabled } => actions.set_start_at_login(enabled),
         WebPrefsMessage::ActivateAtLaunch { enabled } => actions.set_activate_at_launch(enabled),
         WebPrefsMessage::PreventDisplaySleep { enabled } => {
@@ -138,7 +157,7 @@ fn apply_web_message(actions: &dyn PrefsActions, json: &str) -> anyhow::Result<(
             }
         }
     }
-    Ok(())
+    Ok(WebReply::None)
 }
 
 fn schedule_from_web(
@@ -284,18 +303,15 @@ define_class!(
                 return;
             };
 
-            let parsed: Result<WebPrefsMessage, _> = serde_json::from_str(&json);
-            if matches!(parsed, Ok(WebPrefsMessage::Ready)) {
-                self.push_latest_snapshot();
-                return;
-            }
-
             let Some(actions) = self.ivars().actions.get() else {
                 tracing::warn!("preferences WebView message received before actions were installed");
                 return;
             };
-            if let Err(e) = apply_web_message(actions.as_ref(), &json) {
-                tracing::warn!("preferences WebView message ignored: {e:#}");
+            match apply_web_message(actions.as_ref(), &json) {
+                Ok(WebReply::None) => {}
+                Ok(WebReply::Snapshot) => self.push_latest_snapshot(),
+                Ok(WebReply::Language { saved }) => self.push_language(saved),
+                Err(e) => tracing::warn!("preferences WebView message ignored: {e:#}"),
             }
         }
     }
@@ -317,6 +333,24 @@ impl PrefsHandler {
 
     fn install_web_view(&self, web_view: Retained<AnyObject>) {
         let _ = self.ivars().web_view.set(web_view);
+    }
+
+    fn push_language(&self, saved: bool) {
+        let Some(web_view) = self.ivars().web_view.get() else {
+            return;
+        };
+        // SAFETY: WKWebView inherits NSView's nullable window property. WebKit
+        // delivers these callbacks on the main thread.
+        let window: Option<Retained<NSWindow>> = unsafe { msg_send![&**web_view, window] };
+        if let Some(window) = window {
+            set_window_title(&window);
+        }
+        // The cached snapshot predates edits in this window. Only update
+        // language here, preserving the current panel and its live controls.
+        evaluate_preferences_script(
+            web_view,
+            &format!("applyLanguage({}, {saved})", locale_json()),
+        );
     }
 
     fn push_latest_snapshot(&self) {
@@ -371,7 +405,7 @@ impl PreferencesWindow {
                 false,
             )
         };
-        window.setTitle(ns_string!("OpenLid Preferences"));
+        set_window_title(&window);
         // SAFETY: by default a closed NSWindow is released by AppKit, which
         // would dangle our retained handle. We reuse the same window.
         unsafe { window.setReleasedWhenClosed(false) };
@@ -401,6 +435,7 @@ impl PreferencesWindow {
     /// Open the window (or bring it to the front if already visible). Reads
     /// the current snapshot to refresh the WebView first.
     pub fn show(&self, snapshot: &Snapshot, mtm: MainThreadMarker) {
+        set_window_title(&self.window);
         match snapshot_to_web_json(snapshot) {
             Ok(json) => {
                 if let Ok(mut latest) = self.latest_snapshot_json.lock() {
@@ -491,9 +526,29 @@ fn load_preferences_html(web_view: &AnyObject) {
     }
 }
 
+fn set_window_title(window: &NSWindow) {
+    window.setTitle(&NSString::from_str(i18n::tr(
+        "OpenLid Preferences",
+        "OpenLid 偏好设置",
+    )));
+}
+
+// Keep the selected preference distinct from the effective UI language.
+// WKWebView's navigator.language may differ from the app's macOS language.
+fn locale_json() -> serde_json::Value {
+    serde_json::json!({ "language": i18n::language(), "isZh": i18n::is_zh() })
+}
+
 fn evaluate_snapshot_script(web_view: &AnyObject, json: &str) {
+    evaluate_preferences_script(
+        web_view,
+        &format!("applySnapshot({json}, {})", locale_json()),
+    );
+}
+
+fn evaluate_preferences_script(web_view: &AnyObject, call: &str) {
     let script = NSString::from_str(&format!(
-        "window.OpenLidPreferences && window.OpenLidPreferences.applySnapshot({json});"
+        "window.OpenLidPreferences && window.OpenLidPreferences.{call};"
     ));
     let nil_handler: *mut AnyObject = std::ptr::null_mut();
     // SAFETY: -evaluateJavaScript:completionHandler: accepts a JS string and a
@@ -527,12 +582,18 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingActions {
+        language: Mutex<Option<String>>,
         start_at_login: Mutex<Option<bool>>,
         battery_threshold: Mutex<Option<Option<u8>>>,
         schedule: Mutex<Option<Option<Schedule>>>,
     }
 
     impl PrefsActions for RecordingActions {
+        fn set_language(&self, code: &str) -> bool {
+            *self.language.lock().unwrap() = Some(code.to_owned());
+            true
+        }
+
         fn set_start_at_login(&self, enabled: bool) {
             *self.start_at_login.lock().unwrap() = Some(enabled);
         }
@@ -550,6 +611,24 @@ mod tests {
         }
 
         fn set_in_transit_timeout(&self, _minutes: Option<u32>) {}
+    }
+
+    #[test]
+    fn language_choice_is_validated_before_persistence() {
+        let actions = RecordingActions::default();
+        for code in ["zh-Hans", "en", "system"] {
+            let message = serde_json::json!({ "type": "language", "code": code });
+            assert_eq!(
+                apply_web_message(&actions, &message.to_string()).unwrap(),
+                WebReply::Language { saved: true }
+            );
+            assert_eq!(actions.language.lock().unwrap().as_deref(), Some(code));
+        }
+        assert_eq!(
+            apply_web_message(&actions, r#"{"type":"language","code":"unknown"}"#).unwrap(),
+            WebReply::Language { saved: false }
+        );
+        assert_eq!(actions.language.lock().unwrap().as_deref(), Some("system"));
     }
 
     #[test]

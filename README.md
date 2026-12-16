@@ -1,3 +1,73 @@
+# OpenLid · 合盖运行与倒计时
+
+[简体中文](#使用方法) · [English](#english) · [上游项目](https://github.com/openlid/openlid) · [Apache 2.0](LICENSE)
+
+这是 RainWatcher2077 基于 OpenLid v2.4.0 修改的 macOS 菜单栏工具。新增一次性倒计时、指定结束时刻和简体中文界面，保留按周计划、低电量和外出携带保护。
+
+## 使用方法
+
+打开应用后，**右键点菜单栏的笔记本图标，选择「倒计时」**。也可以按住 Option 点按图标。
+
+| 想做什么 | 菜单操作 |
+| --- | --- |
+| 让下载再跑半小时 | 选择「30 分钟」 |
+| 运行 90 分钟 | 选择「自定义时长…」，输入 90。范围为 1 到 10080 分钟 |
+| 今晚 23 点恢复睡眠 | 选择「指定结束时间…」，输入 23:00。若该时刻已过，则在次日结束 |
+| 延长或缩短时长 | 重新选择时长，从现在开始计时 |
+| 取消计时并继续保持活跃 | 选择「不限时」 |
+| 提前结束 | 点「结束倒计时并关闭」，或左键点菜单栏图标 |
+
+菜单栏用 `30m` 等字样显示剩余分钟数，菜单内显示结束时间。到点后 OpenLid 解除防睡眠，实际入睡时机由 macOS 和其他应用决定。应用继续留在菜单栏。退出应用会结束计时。
+
+- **界面语言**可在「偏好设置 → 通用」中选跟随系统、简体中文或 English。切换立即生效。
+- **启动时防止睡眠**会在每次打开时开启新的不限时会话。关闭该选项可沿用上次的普通开关状态。一次性倒计时不会跨启动延续。
+- **保持屏幕常亮**沿用上游设置，默认开启。希望允许闲置锁屏时请关闭此项。
+- **定时计划**仍然限制实际生效时段。倒计时在计划外也继续走。到期后总开关关闭，下一次计划如需生效请重新开启。低电量或外出携带保护也可能提前结束会话。
+
+## 本机构建
+
+适用于 Apple Silicon 和 macOS 13 及以上。需要 Xcode 命令行工具及稳定版 Rust。
+
+```sh
+git clone https://github.com/RainWatcher2077/openlid.git
+cd openlid
+PROFILE=local ./scripts/build-app-bundle.sh
+open target/bundle/OpenLid.app
+```
+
+本机版使用临时签名，未经 Apple 公证。它和上游共用应用标识、配置和控制接口，请先退出其他 OpenLid 版本。上游 Homebrew 和 DMG 安装的是原版。
+
+本机版在每次实际开始防睡眠时请求 macOS 管理员授权，包括计划开始和勾选了启动时开启的情况。授权后才会生效。授权过程中计时仍会继续。取消授权会结束本次会话。它不会安装常驻的特权后台服务，也不改写 sudoers。用于发布的上游构建仍保留原有辅助程序和签名要求。
+
+本机版通过系统的 `pmset` 临时切换全局 `SleepDisabled`，并用 `caffeinate -w` 等待会话进程结束，以便用户关闭、计时到期或正常退出时恢复。若其他工具已禁用系统睡眠，本机版拒绝接管。请勿同时使用多个修改此设置的工具。
+
+**首次使用建议在通风的桌面上测试 1 分钟。** 菜单栏出现感叹号时请查看菜单中的错误提示。若发生异常断电或进程被强制终止，可运行 `pmset -g | grep SleepDisabled` 查看设置。只有确认是本次会话遗留、且其他工具都已关闭时，才使用 `sudo pmset -a disablesleep 0` 恢复系统睡眠。收进包前请先关闭防睡眠。
+
+## 命令行
+
+运行与应用同一个版本的可执行文件。将下方路径替换成实际应用所在的位置。命令行输出保留英文以兼容脚本。
+
+```sh
+app=target/bundle/OpenLid.app/Contents/MacOS/openlid
+"$app" for 1h30m
+"$app" until 23:00
+"$app" status --json
+"$app" off
+```
+
+## English
+
+This fork adds one-shot timers and a Simplified Chinese interface to OpenLid v2.4.0. Right-click the menu bar icon and choose **Countdown**. Choose a preset, enter minutes, or set the next local end time. The menu shows the remaining minutes and end time. Normal sleep resumes when the session ends. A recurring schedule and safeguards can restrict a timed session. **Preferences → General → Language** switches the interface immediately.
+
+Build on an Apple Silicon Mac with `PROFILE=local ./scripts/build-app-bundle.sh`. This ad-hoc signed build uses a macOS authorization prompt for each new active session. It uses a temporary system-wide power setting and a process watcher for cleanup. It installs no privileged daemon. Quit any other copy of OpenLid first. The upstream downloads below provide the original application.
+
+Run the tests with `cargo test --workspace --locked --all-features`. The original project and licensing notices follow.
+
+---
+
+<details>
+<summary>上游原版说明 · Original upstream README</summary>
+
 <div align="center">
 
 <img src="resources/app/AppIcon-readme.png?v=2" alt="Open-Lid" width="128" height="128" />
@@ -411,3 +481,5 @@ new features should go through an issue first.
 
 [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party
 attributions.
+
+</details>

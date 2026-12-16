@@ -1,3 +1,4 @@
+// Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 //! The NSStatusItem wrapper. Owns the menu bar slot, its button, its menu,
 //! and the `MenuHandler` target object. Exposes a single mutating method,
 //! [`UIShared::refresh`], invoked whenever the runtime's snapshot changes
@@ -8,12 +9,16 @@
 //! because every concrete touch happens from a main-thread callback (the
 //! menu click handlers in `MenuHandler`, and `mod::run` itself). If a future
 //! caller wires refresh from a background thread, it MUST hop to main first.
+use super::countdown;
 use super::icons::{laptop_icon, IconState};
 use super::menu::{build_menu, refresh_menu, BuiltMenu, MenuActions, MenuHandler};
+use crate::i18n::tr;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::sel;
-use objc2_app_kit::{NSEventMask, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
+use objc2_app_kit::{
+    NSCellImagePosition, NSEventMask, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+};
 use objc2_foundation::{MainThreadMarker, NSString};
 use openlid_core::ipc::control::Snapshot;
 use std::sync::Arc;
@@ -68,16 +73,37 @@ impl UIShared {
         let image = laptop_icon(state);
         image.setTemplate(true);
         let accessibility = NSString::from_str(match state {
-            IconState::Off => "OpenLid: off",
-            IconState::Armed => "OpenLid: armed",
-            IconState::Active => "OpenLid: active",
+            IconState::Off => tr("OpenLid: off", "OpenLid · 已关闭"),
+            IconState::Armed => tr("OpenLid: armed", "OpenLid · 等待生效"),
+            IconState::Active => tr("OpenLid: active", "OpenLid · 正在防止睡眠"),
         });
         image.setAccessibilityDescription(Some(&accessibility));
 
         if let Some(button) = self.status_item.button(mtm) {
             button.setImage(Some(&image));
-            // Clear any fallback title so we show only the icon.
-            button.setTitle(&NSString::from_str(""));
+            // Timed sessions already refresh at least once per minute.
+            let (title, tooltip) = if matches!(
+                snap.helper,
+                openlid_core::ipc::control::HelperStatus::Error { .. }
+            ) {
+                ("!".to_owned(), super::menu::format_status_header(snap))
+            } else if let Some(at) = snap.until {
+                let now = chrono::Local::now();
+                let minutes = countdown::remaining(at, now);
+                (format!("{minutes}m"), countdown::summary(at, now))
+            } else {
+                (
+                    String::new(),
+                    tr(
+                        "OpenLid · Right-click for countdown and preferences",
+                        "OpenLid · 右键设置倒计时及偏好设置",
+                    )
+                    .to_owned(),
+                )
+            };
+            button.setImagePosition(NSCellImagePosition::ImageLeft);
+            button.setTitle(&NSString::from_str(&title));
+            button.setToolTip(Some(&NSString::from_str(&tooltip)));
         }
 
         refresh_menu(&self.menu, snap);

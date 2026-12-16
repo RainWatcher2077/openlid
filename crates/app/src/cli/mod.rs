@@ -1,4 +1,7 @@
+// Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 mod commands;
+
+pub(crate) use commands::parse_until_at;
 
 use anyhow::Result;
 use clap::Parser;
@@ -16,8 +19,12 @@ pub enum Command {
     Menubar,
     /// Run as privileged helper (used by launchd)
     Helper,
-    /// Turn on sleep prevention (indefinite — use `schedule` for time windows)
+    /// Turn on sleep prevention without a countdown
     On,
+    /// Turn on for a duration such as 30m, 2h or 1h30m (units: h, m, s)
+    For { duration: String },
+    /// Turn on until the next local HH:MM or a future YYYY-MM-DDTHH:MM
+    Until { time: String },
     /// Turn off sleep prevention
     Off,
     /// Show current status
@@ -94,6 +101,8 @@ pub fn run(args: Vec<String>) -> Result<()> {
         Command::Menubar => crate::menubar::run(),
         Command::Helper => anyhow::bail!("the 'helper' role is for launchd only"),
         Command::On => commands::on(),
+        Command::For { duration } => commands::for_duration(&duration),
+        Command::Until { time } => commands::until(&time),
         Command::Off => commands::off(),
         Command::Status { json } => commands::status(json),
         Command::Config(c) => commands::config(c),
@@ -122,6 +131,17 @@ mod tests {
     fn parses_on() {
         let cli = Cli::try_parse_from(["openlid", "on"]).unwrap();
         assert!(matches!(cli.command, Command::On));
+    }
+
+    #[test]
+    fn parses_one_shot_timers() {
+        let cli = Cli::try_parse_from(["openlid", "for", "1h30m"]).unwrap();
+        assert!(matches!(cli.command, Command::For { duration } if duration == "1h30m"));
+        let cli = Cli::try_parse_from(["openlid", "until", "23:00"]).unwrap();
+        assert!(matches!(cli.command, Command::Until { time } if time == "23:00"));
+        for subcommand in ["for", "until"] {
+            assert!(Cli::try_parse_from(["openlid", subcommand]).is_err());
+        }
     }
 
     #[test]
