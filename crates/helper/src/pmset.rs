@@ -1,3 +1,4 @@
+//! Modified in the RainWatcher2077 fork to fail closed on ambiguous status.
 //! Wraps `/usr/bin/pmset` invocations. Pulled out so we can stub in tests.
 
 use anyhow::{anyhow, Result};
@@ -33,15 +34,22 @@ impl Pmset for RealPmset {
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if line.trim_start().starts_with("SleepDisabled") {
-                let last = line.split_whitespace().last().unwrap_or("");
-                return Ok(last == "1");
-            }
-        }
-        Ok(false)
+        parse_status(&String::from_utf8_lossy(&out.stdout))
     }
+}
+
+fn parse_status(text: &str) -> Result<bool> {
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("SleepDisabled") {
+            return match (fields.next(), fields.next()) {
+                (Some("1"), None) => Ok(true),
+                (Some("0"), None) => Ok(false),
+                _ => Err(anyhow!("malformed SleepDisabled value")),
+            };
+        }
+    }
+    Err(anyhow!("SleepDisabled is unavailable"))
 }
 
 #[cfg(test)]
@@ -49,6 +57,20 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
+
+    #[test]
+    fn parse_only_explicit_power_status() {
+        assert!(parse_status(" AC Power:\n  SleepDisabled  1").unwrap());
+        assert!(!parse_status(" SleepDisabled\t0 ").unwrap());
+        for value in [
+            "",
+            "SleepDisabled 2",
+            "SleepDisabledXYZ 0",
+            "SleepDisabled 1 0",
+        ] {
+            assert!(parse_status(value).is_err());
+        }
+    }
 
     pub struct FakePmset {
         pub enabled: Mutex<bool>,

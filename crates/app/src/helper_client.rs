@@ -1,3 +1,4 @@
+// Modified by RainWatcher2077 for the pinned local Mach service.
 //! NSXPC client wrapping the connection to `io.openlid.helper`.
 //!
 //! The most important takeaway for this file: any reply block we hand to
@@ -42,7 +43,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(not(feature = "local-daemon"))]
 const HELPER_MACH_SERVICE_NAME: &str = "io.openlid.helper";
+#[cfg(feature = "local-daemon")]
+const HELPER_MACH_SERVICE_NAME: &str = crate::local_daemon::LABEL;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
@@ -165,6 +169,10 @@ impl HelperClient {
         let interface =
             unsafe { NSXPCInterface::interfaceWithProtocol(openlid_helper_protocol::protocol()) };
         conn.setRemoteObjectInterface(Some(&interface));
+        #[cfg(feature = "local-daemon")]
+        conn.setCodeSigningRequirement(&NSString::from_str(
+            &crate::local_daemon::helper_requirement()?,
+        ));
 
         // Lifecycle handlers. These are NOT reply blocks, so NSXPC does not
         // introspect their signatures — plain `RcBlock::new` is sufficient.
@@ -176,7 +184,11 @@ impl HelperClient {
         });
         conn.setInvalidationHandler(Some(&invalidation_block));
 
-        let interruption_block = RcBlock::new(|| {
+        let interrupted = Arc::clone(&invalidated);
+        let interruption_block = RcBlock::new(move || {
+            if cfg!(feature = "local-daemon") {
+                interrupted.store(true, Ordering::SeqCst);
+            }
             tracing::warn!("XPC connection to helper interrupted");
         });
         conn.setInterruptionHandler(Some(&interruption_block));
@@ -191,7 +203,7 @@ impl HelperClient {
     /// Returns true if this connection has been observed to be invalid. We
     /// check this proactively before each XPC call to avoid the "method not
     /// found" panic on a degenerate proxy.
-    fn is_unavailable(&self) -> bool {
+    pub(crate) fn is_unavailable(&self) -> bool {
         self.invalidated.load(Ordering::SeqCst)
     }
 

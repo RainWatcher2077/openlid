@@ -1,5 +1,6 @@
 // Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 use crate::cli::{ConfigArg, ScheduleArg, UpdateArg};
+use crate::control_server::{control_socket_path, APP_BUNDLE_ID};
 use crate::updater::{install_detect, installer, release, HOMEBREW_UPGRADE_COMMAND};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration, Local, NaiveDateTime, NaiveTime, TimeZone};
@@ -12,14 +13,8 @@ use openlid_core::mode::{DaysOfWeek, Schedule};
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration as StdDuration;
 
-fn socket_path() -> Result<std::path::PathBuf> {
-    let dirs = directories::ProjectDirs::from("io", "openlid", "openlid")
-        .ok_or_else(|| anyhow!("no home"))?;
-    Ok(dirs.config_dir().join("control.sock"))
-}
-
 fn send_request(req: ControlRequest, auto_launch: bool) -> Result<ControlResponse> {
-    let path = socket_path()?;
+    let path = control_socket_path()?;
     let mut attempts = if auto_launch { 6 } else { 1 };
     let mut last_err = None;
     while attempts > 0 {
@@ -28,13 +23,9 @@ fn send_request(req: ControlRequest, auto_launch: bool) -> Result<ControlRespons
             Err(e) => {
                 last_err = Some(e);
                 if auto_launch && attempts == 6 {
-                    // Look up by bundle identifier (-b), not display name (-a).
-                    // -a does a LaunchServices name match that could resolve
-                    // to a different user-installed bundle named "OpenLid";
-                    // -b matches CFBundleIdentifier which the user can't
-                    // collide with for an unsigned/differently-signed app.
+                    // Launch the same build family that owns this socket.
                     let _ = std::process::Command::new("/usr/bin/open")
-                        .args(["-b", "io.openlid.app"])
+                        .args(["-b", APP_BUNDLE_ID])
                         .status();
                 }
                 std::thread::sleep(StdDuration::from_millis(500));
@@ -612,7 +603,7 @@ pub fn update(arg: UpdateArg) -> Result<()> {
         return Ok(());
     }
 
-    if cfg!(feature = "local-session") {
+    if cfg!(any(feature = "local-session", feature = "local-daemon")) {
         return Err(anyhow!("Rebuild this fork from source to update. The upstream release replaces local features."));
     }
     match decide_install_action(&method, arg.yes) {

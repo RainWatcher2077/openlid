@@ -51,6 +51,10 @@ pub fn run() -> Result<()> {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
+    #[cfg(feature = "local-daemon")]
+    if cfg!(feature = "local-daemon") {
+        return run_app(mtm, Arc::new(crate::local_daemon::DaemonPower), None);
+    }
     if cfg!(feature = "local-session") {
         return run_app(
             mtm,
@@ -185,6 +189,14 @@ fn run_app<P: PowerController + 'static>(
         });
     }));
 
+    // A fresh installation opens the management controls. Only an explicit
+    // action in the UI (or the install-helper command) requests authorization.
+    #[cfg(feature = "local-daemon")]
+    if crate::local_daemon::status() != "ready" {
+        let first_run = Arc::clone(&actions);
+        crate::main_thread::run_on_main(move || first_run.open_preferences());
+    }
+
     // Run the event loop. This returns when -[NSApplication terminate:]
     // is invoked (from the Quit menu item).
     NSApplication::sharedApplication(mtm).run();
@@ -269,7 +281,7 @@ fn try_register_helper(surface: &crate::recovery::HelperRecoverySurface) {
     }
 }
 
-fn another_instance_running() -> bool {
+pub(crate) fn another_instance_running() -> bool {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
@@ -405,7 +417,9 @@ where
             return;
         };
         if let Some(ui) = self.ui.get() {
-            if cfg!(feature = "local-session") && self.runtime.snapshot().preventing_sleep_now {
+            if cfg!(any(feature = "local-session", feature = "local-daemon"))
+                && self.runtime.snapshot().preventing_sleep_now
+            {
                 self.runtime.request_reconcile();
             }
             ui.refresh(&self.runtime.snapshot(), mtm);
@@ -479,11 +493,25 @@ where
     S: PowerSourceMonitor + Send + Sync + 'static,
     D: DisplayController + Send + Sync + 'static,
 {
+    #[cfg(feature = "local-daemon")]
+    fn manage_helper(&self, install: bool) -> bool {
+        if let Err(e) = self.runtime.set_enabled(false, None) {
+            tracing::warn!("stopping session before helper maintenance: {e:#}");
+        }
+        let result = crate::local_daemon::manage(install);
+        self.refresh();
+        if let Err(e) = result {
+            tracing::error!("helper management failed: {e:#}");
+            return false;
+        }
+        true
+    }
+
     fn set_language(&self, code: &str) -> bool {
         if !crate::i18n::set_language(code) {
             return false;
         }
-        if !cfg!(feature = "local-session") {
+        if !cfg!(any(feature = "local-session", feature = "local-daemon")) {
             crate::notify::refresh_language();
         }
         self.refresh();
@@ -646,7 +674,7 @@ fn update_check_for_menubar() -> UpdateCheckOutcome {
     if !available {
         return UpdateCheckOutcome::UpToDate { current };
     }
-    if cfg!(feature = "local-session") {
+    if cfg!(any(feature = "local-session", feature = "local-daemon")) {
         return UpdateCheckOutcome::DevBuildRefused {
             path: std::env::current_exe().unwrap_or_default(),
         };

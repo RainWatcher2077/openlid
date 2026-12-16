@@ -1,9 +1,13 @@
+# Modified by RainWatcher2077 for independent local configuration.
 [package]
 name = "openlid-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[features]
+local-daemon = []
 
 [dependencies]
 serde = { workspace = true }

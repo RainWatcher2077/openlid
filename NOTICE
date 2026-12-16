@@ -29,5 +29,6 @@ Tabler Icons (MIT License)
 
 This fork is based on openlid/openlid v2.4.0.
 Modifications by RainWatcher2077 (2026) include one-shot timers, a Simplified
-Chinese interface, scheduled refresh and an optional local-session build.
+Chinese interface, scheduled refresh, a per-session build and an optional
+local daemon with administrator-authorized installation and recovery.
 https://github.com/RainWatcher2077/openlid

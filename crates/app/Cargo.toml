@@ -8,12 +8,14 @@ license.workspace = true
 
 [features]
 local-session = []
+local-daemon = ["openlid-core/local-daemon", "dep:security-framework-sys"]
 
 [[bin]]
 name = "openlid"
 path = "src/main.rs"
 
 [dependencies]
+security-framework-sys = { version = "2", optional = true }
 openlid-core = { workspace = true }
 openlid-helper-protocol = { path = "../helper-protocol" }
 objc2 = { workspace = true }

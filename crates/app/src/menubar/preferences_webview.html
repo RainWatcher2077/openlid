@@ -132,6 +132,49 @@
       color: var(--orange);
     }
 
+    .helper-state {
+      margin-left: 8px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .helper-state::before {
+      content: "";
+      display: inline-block;
+      margin-right: 5px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--orange);
+    }
+
+    .helper-state.ready::before {
+      background: var(--green);
+    }
+
+    .helper-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    .helper-actions button {
+      min-width: 72px;
+      padding: 5px 10px;
+      border: 1px solid var(--line-strong);
+      border-radius: 7px;
+      color: var(--field-button-text);
+      background: var(--field);
+    }
+
+    .helper-actions button:disabled {
+      opacity: 0.55;
+    }
+
+    .helper-actions button:active {
+      background: var(--track);
+    }
+
     .panel h2 {
       margin: 0 0 4px;
       font-size: 20px;
@@ -479,6 +522,9 @@
       language: "system",
       isZh: false,
       languageError: false,
+      helperStatus: null,
+      helperBusy: false,
+      helperError: false,
       panel: "general",
       timeFormat: "24",
       startAtLogin: true,
@@ -529,6 +575,21 @@
     function applyLanguage(locale, saved) {
       updateLocale(locale, saved);
       render();
+    }
+
+    function manageHelper(install) {
+      if (!state.helperStatus || state.helperBusy) return;
+      state.helperBusy = true;
+      state.helperError = false;
+      render();
+      post({ type: "manage-helper", install });
+    }
+
+    function applyHelperStatus(status, completed) {
+      state.helperStatus = status;
+      state.helperBusy = false;
+      state.helperError = !completed;
+      if (state.panel === "general") render();
     }
 
     function pad(value) {
@@ -753,6 +814,45 @@
       `;
     }
 
+    function helperSection() {
+      const status = state.helperStatus;
+      if (!status) return "";
+      const labels = {
+        ready: tr("Ready", "已就绪"),
+        missing: tr("Not installed", "未安装"),
+        outdated: tr("Update required", "需要更新"),
+        unavailable: tr("Unavailable", "不可用"),
+      };
+      const install = status === "missing" ? tr("Install…", "安装…")
+        : status === "outdated" ? tr("Update…", "更新…") : tr("Repair…", "修复…");
+      const busy = state.helperBusy;
+      return `
+        <div class="section" id="localHelper" role="group" aria-labelledby="helperLabel" aria-busy="${busy}">
+          <div class="row">
+            <div>
+              <div class="label">
+                <span id="helperLabel">${tr("Background helper", "后台辅助程序")}</span>
+                <span role="status" class="helper-state ${status === "ready" ? "ready" : ""}">
+                  ${busy ? tr("Working…", "正在处理…") : labels[status]}
+                </span>
+              </div>
+              <div class="help" id="helperHelp">
+                ${tr("Required to keep your Mac awake with the lid closed. Changes need administrator approval.",
+                  "合盖防睡眠需要此辅助程序。更改时需要管理员授权。")}
+              </div>
+            </div>
+            <div class="helper-actions">
+              ${status !== "ready" ? `<button id="installHelper" type="button" onclick="manageHelper(true)"
+                aria-describedby="helperHelp" ${busy ? "disabled" : ""}>${install}</button>` : ""}
+              ${status !== "missing" ? `<button id="uninstallHelper" type="button" onclick="manageHelper(false)"
+                aria-describedby="helperHelp" ${busy ? "disabled" : ""}>${tr("Uninstall…", "卸载…")}</button>` : ""}
+            </div>
+          </div>
+          ${state.helperError ? `<div class="save-error" role="alert">${tr("The action was cancelled or couldn’t finish. Try again.", "操作已取消或未能完成，请重试。")}</div>` : ""}
+        </div>
+      `;
+    }
+
     function generalPanel() {
       return `
         <section class="panel active">
@@ -781,6 +881,7 @@
             </div>
             ${state.languageError ? `<div class="save-error" role="alert">${tr("Couldn’t save the language. Try again.", "无法保存语言设置，请重试。")}</div>` : ""}
           </div>
+          ${helperSection()}
         </section>
       `;
     }
@@ -884,6 +985,9 @@
     function applySnapshot(snapshot, locale = state) {
       hydrating = true;
       updateLocale(locale);
+      state.helperStatus = snapshot.helperStatus ?? null;
+      state.helperBusy = false;
+      state.helperError = false;
       state.startAtLogin = Boolean(snapshot.startAtLogin);
       state.activateAtLaunch = Boolean(snapshot.activateAtLaunch);
       state.preventDisplaySleep = Boolean(snapshot.preventDisplaySleep);
@@ -917,7 +1021,7 @@
       }
     }
 
-    window.OpenLidPreferences = { applySnapshot, applyLanguage };
+    window.OpenLidPreferences = { applySnapshot, applyLanguage, applyHelperStatus };
     if (window.webkit?.messageHandlers?.openlid) {
       post({ type: "ready" });
     } else {

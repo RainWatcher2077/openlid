@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.rainwatcher2077.openlid.helper</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/PrivilegedHelperTools/io.github.rainwatcher2077.openlid.helper</string>
+        <string>__UID__</string>
+        <string>__CDHASH__</string>
+    </array>
+    <key>MachServices</key>
+    <dict>
+        <key>io.github.rainwatcher2077.openlid.helper</key>
+        <true/>
+    </dict>
+    <key>AssociatedBundleIdentifiers</key>
+    <array><string>io.github.rainwatcher2077.openlid</string></array>
+    <!-- Also check for a stale ownership marker on boot and after a crash.
+         An idle clean exit leaves the service available on demand. -->
+    <key>KeepAlive</key>
+    <dict><key>SuccessfulExit</key><false/></dict>
+</dict>
+</plist>

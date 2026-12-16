@@ -1032,6 +1032,7 @@ dependencies = [
  "objc2-user-notifications",
  "openlid-core",
  "openlid-helper-protocol",
+ "security-framework-sys",
  "semver",
  "serde",
  "serde_json",

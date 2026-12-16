@@ -2,7 +2,11 @@
 # Modified in the RainWatcher2077 fork for countdowns, localization and local builds.
 # scripts/build-app-bundle.sh
 #
-# Build OpenLid.app. Three profiles:
+# Build OpenLid.app. Four profiles:
+#
+#   PROFILE=daemon ./scripts/build-app-bundle.sh
+#                                           — DAEMON (ad-hoc signed fork with
+#                                              a separately installed helper).
 #
 #   PROFILE=local ./scripts/build-app-bundle.sh
 #                                           — LOCAL (ad-hoc signed, per-session
@@ -26,9 +30,9 @@ cd "$(dirname "$0")/.."
 
 PROFILE="${PROFILE:-dev}"
 case "$PROFILE" in
-    dev|local|release) ;;
+    dev|local|daemon|release) ;;
     *)
-        echo "Unknown PROFILE=$PROFILE. Use PROFILE=dev, PROFILE=local or PROFILE=release." >&2
+        echo "Unknown PROFILE=$PROFILE. Use dev, local, daemon or release." >&2
         exit 1
         ;;
 esac
@@ -43,10 +47,14 @@ else
     CARGO_PROFILE_FLAG=""
     CARGO_TARGET_DIR_SUFFIX="debug"
     OPEN_LID_HELPER_PROFILE="dev"
-    if [ "$PROFILE" = "local" ]; then
+    if [ "$PROFILE" = "local" ] || [ "$PROFILE" = "daemon" ]; then
         CARGO_PROFILE_FLAG="--release"
         CARGO_TARGET_DIR_SUFFIX="release"
-        OPEN_LID_HELPER_PROFILE="none"
+        if [ "$PROFILE" = "daemon" ]; then
+            OPEN_LID_HELPER_PROFILE="daemon"
+        else
+            OPEN_LID_HELPER_PROFILE="none"
+        fi
     fi
     SIGNING_IDENTITY="-"
     SIGN_OPTS=(--force --sign - --options runtime)
@@ -54,7 +62,11 @@ fi
 
 echo "Building profile=${PROFILE}, helper code-req=${OPEN_LID_HELPER_PROFILE}, signing=${SIGNING_IDENTITY}"
 
-if [ "$PROFILE" = "local" ]; then
+if [ "$PROFILE" = "daemon" ]; then
+    # Build the app only after signing the exact helper it will install.
+    OPEN_LID_HELPER_PROFILE="$OPEN_LID_HELPER_PROFILE" \
+        cargo build --release --locked -p openlid-helper --features local-daemon
+elif [ "$PROFILE" = "local" ]; then
     cargo build --locked --release -p openlid --features local-session
 else
     OPEN_LID_HELPER_PROFILE="$OPEN_LID_HELPER_PROFILE" \
@@ -72,16 +84,27 @@ mkdir -p "$APP/Contents/Resources"
 # tweaks their indexer settings.
 touch target/.metadata_never_index 2>/dev/null || true
 
-cp "target/${CARGO_TARGET_DIR_SUFFIX}/openlid" "$APP/Contents/MacOS/openlid"
 cp resources/app/Info.plist "$APP/Contents/Info.plist"
 cp LICENSE NOTICE "$APP/Contents/Resources/"
-if [ "$PROFILE" != "local" ]; then
+if [ "$PROFILE" = "daemon" ]; then
+    APP_ID="io.github.rainwatcher2077.openlid"
+    HELPER="$APP/Contents/MacOS/openlid-helper"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID" "$APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName OpenLid 中文版" "$APP/Contents/Info.plist"
+    cp "target/${CARGO_TARGET_DIR_SUFFIX}/openlid-helper" "$HELPER"
+    codesign "${SIGN_OPTS[@]}" --identifier "$APP_ID.helper" "$HELPER"
+    codesign --verify --strict "$HELPER"
+    HELPER_SHA256="$(shasum -a 256 "$HELPER" | awk '{print $1}')"
+    OPENLID_HELPER_SHA256="$HELPER_SHA256" \
+        cargo build --release --locked -p openlid --features local-daemon
+elif [ "$PROFILE" != "local" ]; then
     mkdir -p "$APP/Contents/Library/LaunchDaemons"
     cp "target/${CARGO_TARGET_DIR_SUFFIX}/openlid-helper" "$APP/Contents/MacOS/openlid-helper"
     cp resources/helper/io.openlid.helper.plist "$APP/Contents/Library/LaunchDaemons/io.openlid.helper.plist"
 else
     /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName OpenLid Local" "$APP/Contents/Info.plist"
 fi
+cp "target/${CARGO_TARGET_DIR_SUFFIX}/openlid" "$APP/Contents/MacOS/openlid"
 
 # App icon
 if [ ! -f resources/app/AppIcon.icns ]; then
@@ -97,11 +120,18 @@ cp resources/app/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # entitlements (e.g., for Mac App Store distribution), the *.entitlements
 # files at resources/{app,helper}/ are the place to add them.
 # ─────────────────────────────────────────────────────────────────────────────
-if [ "$PROFILE" != "local" ]; then
-    codesign "${SIGN_OPTS[@]}" "$APP/Contents/MacOS/openlid-helper"
+if [ "$PROFILE" = "daemon" ]; then
+    # --deep signing would replace the helper signature after its digest
+    # has been compiled into the app. Recursing during verification is safe.
+    codesign "${SIGN_OPTS[@]}" "$APP"
+    printf '%s  %s\n' "$HELPER_SHA256" "$HELPER" | shasum -a 256 -c -
+else
+    if [ "$PROFILE" != "local" ]; then
+        codesign "${SIGN_OPTS[@]}" "$APP/Contents/MacOS/openlid-helper"
+    fi
+    codesign "${SIGN_OPTS[@]}" "$APP/Contents/MacOS/openlid"
+    codesign "${SIGN_OPTS[@]}" --deep "$APP"
 fi
-codesign "${SIGN_OPTS[@]}" "$APP/Contents/MacOS/openlid"
-codesign "${SIGN_OPTS[@]}" --deep "$APP"
 
 # Verify signing actually worked
 codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | tail -3

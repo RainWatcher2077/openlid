@@ -259,6 +259,11 @@ pub fn format_status_header(snap: &Snapshot) -> String {
                 "Off · Sleep prevention ended early",
                 "已关闭 · 防睡眠提前结束",
             )
+        } else if cfg!(feature = "local-daemon") {
+            tr(
+                "Check the helper in Preferences",
+                "请前往偏好设置检查辅助程序",
+            )
         } else if snap.enabled {
             tr(
                 "Not active · Check helper access",

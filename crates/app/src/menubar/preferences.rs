@@ -31,6 +31,9 @@ const PREFERENCES_HTML: &str = include_str!("preferences_webview.html");
 pub trait PrefsActions: Send + Sync {
     /// Persist the selected language and refresh the menu bar.
     fn set_language(&self, code: &str) -> bool;
+    /// Request authorization to install or update (true), or remove (false).
+    #[cfg(feature = "local-daemon")]
+    fn manage_helper(&self, install: bool) -> bool;
     fn set_start_at_login(&self, enabled: bool);
     fn set_activate_at_launch(&self, enabled: bool);
     fn set_battery_threshold(&self, pct: Option<u8>);
@@ -54,6 +57,10 @@ const DEFAULT_SCHEDULE_END: (u32, u32) = (17, 0);
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum WebPrefsMessage {
     Ready,
+    #[cfg(feature = "local-daemon")]
+    ManageHelper {
+        install: bool,
+    },
     Language {
         code: String,
     },
@@ -85,6 +92,8 @@ enum WebPrefsMessage {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WebPrefsSnapshot {
+    #[cfg(feature = "local-daemon")]
+    helper_status: &'static str,
     start_at_login: bool,
     activate_at_launch: bool,
     prevent_display_sleep: bool,
@@ -113,13 +122,25 @@ struct WebScheduleSetting {
 enum WebReply {
     None,
     Snapshot,
-    Language { saved: bool },
+    #[cfg(feature = "local-daemon")]
+    Helper {
+        completed: bool,
+    },
+    Language {
+        saved: bool,
+    },
 }
 
 fn apply_web_message(actions: &dyn PrefsActions, json: &str) -> anyhow::Result<WebReply> {
     let message: WebPrefsMessage = serde_json::from_str(json)?;
     match message {
         WebPrefsMessage::Ready => return Ok(WebReply::Snapshot),
+        #[cfg(feature = "local-daemon")]
+        WebPrefsMessage::ManageHelper { install } => {
+            return Ok(WebReply::Helper {
+                completed: actions.manage_helper(install),
+            });
+        }
         WebPrefsMessage::Language { code } => {
             let saved =
                 matches!(code.as_str(), "system" | "en" | "zh-Hans") && actions.set_language(&code);
@@ -219,6 +240,8 @@ fn days_from_web(raw: Option<Vec<String>>) -> anyhow::Result<DaysOfWeek> {
 fn snapshot_to_web_json(snap: &Snapshot) -> anyhow::Result<String> {
     let schedule = snap.modifiers.schedule.as_ref();
     let web = WebPrefsSnapshot {
+        #[cfg(feature = "local-daemon")]
+        helper_status: crate::local_daemon::status(),
         start_at_login: snap.start_at_login,
         activate_at_launch: snap.activate_at_launch,
         prevent_display_sleep: snap.prevent_display_sleep,
@@ -310,6 +333,8 @@ define_class!(
             match apply_web_message(actions.as_ref(), &json) {
                 Ok(WebReply::None) => {}
                 Ok(WebReply::Snapshot) => self.push_latest_snapshot(),
+                #[cfg(feature = "local-daemon")]
+                Ok(WebReply::Helper { completed }) => self.push_helper_status(completed),
                 Ok(WebReply::Language { saved }) => self.push_language(saved),
                 Err(e) => tracing::warn!("preferences WebView message ignored: {e:#}"),
             }
@@ -333,6 +358,19 @@ impl PrefsHandler {
 
     fn install_web_view(&self, web_view: Retained<AnyObject>) {
         let _ = self.ivars().web_view.set(web_view);
+    }
+
+    #[cfg(feature = "local-daemon")]
+    fn push_helper_status(&self, completed: bool) {
+        if let Some(web_view) = self.ivars().web_view.get() {
+            // Check actual state even after cancellation or a partial failure.
+            // Replaying the snapshot here would overwrite unrelated edits.
+            let status = serde_json::json!(crate::local_daemon::status());
+            evaluate_preferences_script(
+                web_view,
+                &format!("applyHelperStatus({status}, {completed})"),
+            );
+        }
     }
 
     fn push_language(&self, saved: bool) {
@@ -582,6 +620,8 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingActions {
+        #[cfg(feature = "local-daemon")]
+        helper_request: Mutex<Option<bool>>,
         language: Mutex<Option<String>>,
         start_at_login: Mutex<Option<bool>>,
         battery_threshold: Mutex<Option<Option<u8>>>,
@@ -589,6 +629,13 @@ mod tests {
     }
 
     impl PrefsActions for RecordingActions {
+        #[cfg(feature = "local-daemon")]
+        fn manage_helper(&self, install: bool) -> bool {
+            *self.helper_request.lock().unwrap() = Some(install);
+            // Simulate a completed install and a cancelled removal.
+            install
+        }
+
         fn set_language(&self, code: &str) -> bool {
             *self.language.lock().unwrap() = Some(code.to_owned());
             true
@@ -611,6 +658,23 @@ mod tests {
         }
 
         fn set_in_transit_timeout(&self, _minutes: Option<u32>) {}
+    }
+
+    #[test]
+    fn helper_management_is_available_only_in_local_daemon_builds() {
+        let actions = RecordingActions::default();
+        for install in [true, false] {
+            let json = serde_json::json!({ "type": "manage-helper", "install": install });
+            let reply = apply_web_message(&actions, &json.to_string());
+            #[cfg(feature = "local-daemon")]
+            {
+                assert_eq!(reply.unwrap(), WebReply::Helper { completed: install });
+                assert_eq!(*actions.helper_request.lock().unwrap(), Some(install));
+            }
+            #[cfg(not(feature = "local-daemon"))]
+            assert!(reply.is_err());
+        }
+        assert!(apply_web_message(&actions, r#"{"type":"manage-helper"}"#).is_err());
     }
 
     #[test]

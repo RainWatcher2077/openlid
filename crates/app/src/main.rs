@@ -5,6 +5,8 @@ mod helper_client;
 mod helper_installer;
 mod i18n;
 mod launch_at_login;
+#[cfg(feature = "local-daemon")]
+mod local_daemon;
 mod local_session;
 mod main_thread;
 mod menubar;
@@ -29,8 +31,7 @@ fn run() -> Result<()> {
     setup_logging()?;
     let args: Vec<String> = std::env::args().collect();
 
-    let subcommand = args.get(1).map(String::as_str);
-    match subcommand {
+    match args.get(1).map(String::as_str) {
         // Explicit `menubar` always runs foreground — the .app bundle uses this.
         Some("menubar") => menubar::run(),
         Some(_) => cli::run(args),
@@ -94,11 +95,13 @@ fn setup_logging() -> Result<()> {
     use tracing_subscriber::EnvFilter;
     let dirs = ProjectDirs::from("io", "openlid", "openlid")
         .ok_or_else(|| anyhow::anyhow!("no home directory"))?;
-    let log_dir = dirs
-        .data_dir()
-        .parent()
-        .unwrap_or(dirs.data_dir())
-        .join("Logs/openlid");
+    let log_dir = dirs.data_dir().parent().unwrap_or(dirs.data_dir()).join(
+        if cfg!(feature = "local-daemon") {
+            "Logs/OpenLidLocal"
+        } else {
+            "Logs/openlid"
+        },
+    );
     std::fs::create_dir_all(&log_dir).ok();
     let file = tracing_appender::rolling::daily(&log_dir, "app.log");
     tracing_subscriber::fmt()

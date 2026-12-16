@@ -6,7 +6,9 @@
 
 ## 使用方法
 
-打开应用后，**右键点菜单栏的笔记本图标，选择「倒计时」**。也可以按住 Option 点按图标。
+**首次使用「OpenLid 中文版」**，先退出其他版本，打开应用，在「偏好设置 → 通用 → 后台辅助程序」点「安装…」。请在 macOS 的系统弹窗里完成一次管理员授权。状态显示「已就绪」后，日常开关、计时和按计划启动都可以直接使用。
+
+**右键点菜单栏的笔记本图标，选择「倒计时」**。也可以按住 Option 点按图标。
 
 | 想做什么 | 菜单操作 |
 | --- | --- |
@@ -31,15 +33,21 @@
 ```sh
 git clone https://github.com/RainWatcher2077/openlid.git
 cd openlid
-PROFILE=local ./scripts/build-app-bundle.sh
+PROFILE=daemon ./scripts/build-app-bundle.sh
 open target/bundle/OpenLid.app
 ```
 
-本机版使用临时签名，未经 Apple 公证。它和上游共用应用标识、配置和控制接口，请先退出其他 OpenLid 版本。上游 Homebrew 和 DMG 安装的是原版。
+建议先将生成的 `OpenLid.app` 放入「应用程序」。这是本机临时签名构建，未经 Apple 公证。上游 Homebrew 和 DMG 安装的是原版。此构建的应用标识和配置目录独立，旧版设置不会自动迁入。它不会保存管理员密码或修改 sudoers。
 
-本机版在每次实际开始防睡眠时请求 macOS 管理员授权，包括计划开始和勾选了启动时开启的情况。授权后才会生效。授权过程中计时仍会继续。取消授权会结束本次会话。它不会安装常驻的特权后台服务，也不改写 sudoers。用于发布的上游构建仍保留原有辅助程序和签名要求。
+### 管理后台辅助程序
 
-本机版通过系统的 `pmset` 临时切换全局 `SleepDisabled`，并用 `caffeinate -w` 等待会话进程结束，以便用户关闭、计时到期或正常退出时恢复。若其他工具已禁用系统睡眠，本机版拒绝接管。请勿同时使用多个修改此设置的工具。
+- **安装一次**后，系统通过 launchd 按需启动辅助程序。重新启动 Mac 后注册仍然保留。是否登录时打开菜单栏应用，可在偏好设置中单独选择。
+- **授权范围**为安装时的用户和这一版应用的签名哈希。应用也会检查辅助程序的签名和文件摘要。更换用户或更新应用后，如果显示「需要更新」，请点「更新…」并重新授权。本机同一时间仅支持一个授权用户。
+- **停止与恢复**使用系统的全局 `SleepDisabled` 设置。辅助程序记录自己是否改过这个设置，在关闭、到期、客户端断开或服务重新启动时恢复。若其他工具已经禁用睡眠，OpenLid 会拒绝接管。请勿同时使用多个修改该设置的工具。
+- **卸载**时先到「偏好设置 → 通用 → 后台辅助程序」点「卸载…」，确认授权后再退出并移除应用。直接删除应用会留下系统服务。若不可用，请先检查「系统设置 → 通用 → 登录项与扩展」中的后台项目是否允许，再点「修复…」。
+- **系统文件**包括 `/Library/LaunchDaemons/io.github.rainwatcher2077.openlid.helper.plist` 和 `/Library/PrivilegedHelperTools/io.github.rainwatcher2077.openlid.helper`。防睡眠生效期间，后一个目录中还会有 `io.github.rainwatcher2077.openlid.active` 恢复标记。
+
+另有 `PROFILE=local` 构建，适合不安装特权服务的情况。该版与上游共用应用标识和配置，每次开始防睡眠都需要授权，通过 `caffeinate -w` 监控会话退出。
 
 **首次使用建议在通风的桌面上测试 1 分钟。** 菜单栏出现感叹号时请查看菜单中的错误提示。若发生异常断电或进程被强制终止，可运行 `pmset -g | grep SleepDisabled` 查看设置。只有确认是本次会话遗留、且其他工具都已关闭时，才使用 `sudo pmset -a disablesleep 0` 恢复系统睡眠。收进包前请先关闭防睡眠。
 
@@ -55,13 +63,17 @@ app=target/bundle/OpenLid.app/Contents/MacOS/openlid
 "$app" off
 ```
 
+后台辅助程序版另有 `helper-status` 查询安装状态、`install-helper --check` 检查安装包。若需从终端安装或卸载，请先退出菜单栏应用，再使用 `install-helper` 或 `uninstall-helper`。
+
 ## English
 
 This fork adds one-shot timers and a Simplified Chinese interface to OpenLid v2.4.0. Right-click the menu bar icon and choose **Countdown**. Choose a preset, enter minutes, or set the next local end time. The menu shows the remaining minutes and end time. Normal sleep resumes when the session ends. A recurring schedule and safeguards can restrict a timed session. **Preferences → General → Language** switches the interface immediately.
 
-Build on an Apple Silicon Mac with `PROFILE=local ./scripts/build-app-bundle.sh`. This ad-hoc signed build uses a macOS authorization prompt for each new active session. It uses a temporary system-wide power setting and a process watcher for cleanup. It installs no privileged daemon. Quit any other copy of OpenLid first. The upstream downloads below provide the original application.
+On an Apple Silicon Mac, build with `PROFILE=daemon ./scripts/build-app-bundle.sh`. Move the app to Applications. Quit other OpenLid versions, launch the new app and select **Preferences → General → Background helper → Install**. macOS asks for administrator approval during setup. The local launchd service accepts the installing user and this signed app build. Daily toggles and timers need no further approval. After changing the app build, choose **Update** if prompted. Choose **Uninstall** in the same pane before deleting the app.
 
-Run the tests with `cargo test --workspace --locked --all-features`. The original project and licensing notices follow.
+The helper changes a system-wide power setting. It restores changes it owns on session end, disconnect or service restart. Avoid running other tools that change the same setting. The alternative `PROFILE=local` requires authorization per active session and installs no daemon. Both builds use local ad hoc signatures. The upstream downloads below provide the original application.
+
+Run `cargo test --workspace --locked --all-features` and, as an ordinary macOS user, `python3 scripts/test-local-installer.py` for isolated installation and rollback tests. The original project and licensing notices follow.
 
 ---
 

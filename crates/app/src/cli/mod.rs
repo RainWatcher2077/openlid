@@ -19,6 +19,19 @@ pub enum Command {
     Menubar,
     /// Run as privileged helper (used by launchd)
     Helper,
+    /// Check the local daemon installation without requesting authorization
+    #[cfg(feature = "local-daemon")]
+    HelperStatus,
+    /// Install or update the local daemon after administrator confirmation
+    #[cfg(feature = "local-daemon")]
+    InstallHelper {
+        /// Only verify this app and its bundled helper, without changes
+        #[arg(long)]
+        check: bool,
+    },
+    /// Remove this fork's local daemon after administrator confirmation
+    #[cfg(feature = "local-daemon")]
+    UninstallHelper,
     /// Turn on sleep prevention without a countdown
     On,
     /// Turn on for a duration such as 30m, 2h or 1h30m (units: h, m, s)
@@ -100,6 +113,23 @@ pub fn run(args: Vec<String>) -> Result<()> {
     match cli.command {
         Command::Menubar => crate::menubar::run(),
         Command::Helper => anyhow::bail!("the 'helper' role is for launchd only"),
+        #[cfg(feature = "local-daemon")]
+        Command::HelperStatus => {
+            println!("{}", crate::local_daemon::status());
+            Ok(())
+        }
+        #[cfg(feature = "local-daemon")]
+        Command::InstallHelper { check: true } => crate::local_daemon::check_bundle(),
+        #[cfg(feature = "local-daemon")]
+        action @ (Command::InstallHelper { check: false } | Command::UninstallHelper) => {
+            anyhow::ensure!(
+                !crate::menubar::another_instance_running(),
+                "Quit OpenLid first or use Preferences"
+            );
+            crate::local_daemon::manage(matches!(action, Command::InstallHelper { .. }))?;
+            println!("{}", crate::local_daemon::status());
+            Ok(())
+        }
         Command::On => commands::on(),
         Command::For { duration } => commands::for_duration(&duration),
         Command::Until { time } => commands::until(&time),

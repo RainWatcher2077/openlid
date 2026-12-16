@@ -1,5 +1,6 @@
+// Modified in the RainWatcher2077 fork to isolate the local daemon app.
 //! Unix domain socket server. Accepts one request per connection, replies, closes.
-//! Path: ~/Library/Application Support/io.openlid.app/control.sock.
+//! The CLI, single-instance probe and server share the same profile-specific path.
 //!
 //! Access control:
 //!   1. The socket lives inside `~/Library/Application Support` which is
@@ -27,12 +28,22 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub(crate) const APP_BUNDLE_ID: &str = if cfg!(feature = "local-daemon") {
+    "io.github.rainwatcher2077.openlid"
+} else {
+    "io.openlid.app"
+};
+
 pub fn control_socket_path() -> Result<PathBuf> {
-    let dirs = directories::ProjectDirs::from("io", "openlid", "openlid")
-        .ok_or_else(|| anyhow::anyhow!("no home"))?;
-    let dir = dirs.config_dir();
-    std::fs::create_dir_all(dir).ok();
-    Ok(dir.join("control.sock"))
+    // Upstream uses io.openlid.openlid for IPC, distinct from its bundle ID.
+    // Keep path lookup read-only so `openlid status` does not create files.
+    let dirs = if cfg!(feature = "local-daemon") {
+        directories::ProjectDirs::from_path(APP_BUNDLE_ID.into())
+    } else {
+        directories::ProjectDirs::from("io", "openlid", "openlid")
+    }
+    .ok_or_else(|| anyhow::anyhow!("no home"))?;
+    Ok(dirs.config_dir().join("control.sock"))
 }
 
 pub fn spawn<P, L, S, D>(rt: Arc<StateRuntime<P, L, S, D>>) -> Result<()>
@@ -43,6 +54,7 @@ where
     D: DisplayController + Send + Sync + 'static,
 {
     let path = control_socket_path()?;
+    std::fs::create_dir_all(path.parent().expect("socket has a config directory"))?;
     let _ = std::fs::remove_file(&path);
 
     let name = path.clone().to_fs_name::<GenericFilePath>()?;

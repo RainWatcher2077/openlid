@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# RainWatcher2077: a local, per-user and per-build pinned launch daemon.
+local-daemon = []
+
 [[bin]]
 name = "openlid-helper"
 path = "src/main.rs"
@@ -13,7 +17,7 @@ path = "src/main.rs"
 openlid-core = { workspace = true }
 openlid-helper-protocol = { path = "../helper-protocol" }
 objc2 = { workspace = true }
-objc2-foundation = { workspace = true }
+objc2-foundation = { workspace = true, features = ["libc"] }
 block2 = { workspace = true }
 core-foundation = { workspace = true }
 security-framework = { workspace = true }

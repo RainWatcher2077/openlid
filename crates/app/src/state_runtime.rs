@@ -625,7 +625,7 @@ where
                     applied.error = Some(e.to_string());
                     // Local builds prompt interactively. Cancel means stop,
                     // never re-prompt on the next power or clock event.
-                    if desired && cfg!(feature = "local-session") {
+                    if desired && cfg!(any(feature = "local-session", feature = "local-daemon")) {
                         let mut cfg = self.config.lock().unwrap();
                         let mut state = self.state.lock().unwrap();
                         state.enabled = false;
@@ -680,6 +680,10 @@ where
         if (!desired && applied.system) || (!want_assertion && applied.display) {
             let retry = Local::now() + chrono::Duration::seconds(15);
             next = Some(next.map_or(retry, |at| at.min(retry)));
+        }
+        // Detect a restarted helper even during an indefinite session.
+        if desired && cfg!(feature = "local-daemon") && next.is_none() {
+            next = Some(Local::now() + chrono::Duration::minutes(1));
         }
         let _ = self.timer.send(next);
     }
@@ -857,7 +861,7 @@ mod tests {
         (rt, power, ps, disp, dir)
     }
 
-    #[cfg(feature = "local-session")]
+    #[cfg(any(feature = "local-session", feature = "local-daemon"))]
     #[test]
     fn denied_or_interrupted_session_stays_off_until_reenabled() {
         let (rt, power, _, display, dir) = fresh_runtime();

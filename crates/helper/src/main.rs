@@ -1,3 +1,4 @@
+//! Modified in the RainWatcher2077 fork for a separate, locally pinned helper.
 //! openlid-helper — the privileged daemon.
 //!
 //! Loaded by launchd as root. Listens for NSXPC connections from the
@@ -5,8 +6,11 @@
 //! `pmset -a disablesleep` on request, and self-exits after 15 s of
 //! inactivity.
 
+#[cfg(not(feature = "local-daemon"))]
 mod client_validator;
 mod idle_exit;
+#[cfg(feature = "local-daemon")]
+mod local_daemon;
 mod ownership_marker;
 mod pmset;
 mod xpc_listener;
@@ -15,8 +19,12 @@ use anyhow::Result;
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 
+#[cfg(not(feature = "local-daemon"))]
 use pmset::Pmset;
+#[cfg(feature = "local-daemon")]
+const HELPER_MACH_SERVICE_NAME: &str = "io.github.rainwatcher2077.openlid.helper";
 
+#[cfg(not(feature = "local-daemon"))]
 const HELPER_MACH_SERVICE_NAME: &str = "io.openlid.helper";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -37,6 +45,7 @@ const HELPER_MACH_SERVICE_NAME: &str = "io.openlid.helper";
 /// `io.openlid.app`. Ad-hoc-signed local builds satisfy this. NEVER ship a
 /// distributed build with DEV active — any locally compiled "io.openlid.app"
 /// could control your root daemon.
+#[cfg(not(feature = "local-daemon"))]
 const DEV_REQUIREMENT: &str = r#"identifier "io.openlid.app""#;
 
 /// PROD — pins to bundle id + Apple-issued Developer ID Application cert
@@ -48,11 +57,13 @@ const DEV_REQUIREMENT: &str = r#"identifier "io.openlid.app""#;
 ///
 /// Together they mean: "the binary must be signed by a Developer ID
 /// Application certificate issued under Apple's Developer ID CA to this team."
+#[cfg(not(feature = "local-daemon"))]
 const PROD_REQUIREMENT: &str = r#"identifier "io.openlid.app" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "X5SZL4562S""#;
 
 /// Selects DEV vs PROD requirement at build time. `OPEN_LID_HELPER_PROFILE`
 /// is read by `build.rs` and turned into a `cfg(helper_profile_dev)` flag
 /// the helper checks here.
+#[cfg(not(feature = "local-daemon"))]
 fn active_requirement() -> &'static str {
     if cfg!(helper_profile_dev) {
         DEV_REQUIREMENT
@@ -62,50 +73,42 @@ fn active_requirement() -> &'static str {
 }
 
 fn main() -> Result<()> {
-    setup_logging()?;
     guard_launched_by_launchd()?;
+    setup_logging()?;
     tracing::info!("openlid-helper starting (pid {})", std::process::id());
 
     let pmset = Arc::new(pmset::RealPmset);
     let marker = Arc::new(ownership_marker::OwnershipMarker::new());
-    let requirement = active_requirement();
-    tracing::info!(
-        "openlid-helper using {} code-requirement profile",
-        if cfg!(helper_profile_dev) {
-            "DEV (permissive — local builds only)"
-        } else {
-            "PROD (Developer ID + Team ID pinned)"
+    #[cfg(feature = "local-daemon")]
+    let validator = {
+        // A failed restore leaves the marker intact. launchd retries a
+        // non-zero exit before any client can claim the previous session.
+        local_daemon::restore(pmset.as_ref(), &marker)?;
+        Arc::new(local_daemon::ClientValidator::parse(
+            &std::env::args().skip(1).collect::<Vec<_>>(),
+        )?)
+    };
+    #[cfg(not(feature = "local-daemon"))]
+    let validator = {
+        if marker.exists() {
+            pmset.set_disable_sleep(false)?;
+            marker.remove()?;
         }
-    );
-    let validator = Arc::new(client_validator::ClientValidator::new(requirement));
-    let idle_exit = idle_exit::IdleExit::new();
-
-    // Stale-state recovery: if the marker is present at startup, the previous
-    // helper (or app) probably crashed without cleaning up. Restore normal
-    // sleep behavior and remove the marker before accepting connections.
-    if marker.exists() {
-        tracing::warn!("ownership marker present at startup; restoring sleep");
-        let _ = pmset.set_disable_sleep(false);
-        let _ = marker.remove();
-    }
+        Arc::new(client_validator::ClientValidator::new(active_requirement()))
+    };
 
     let helper = xpc_listener::HelperImpl {
         pmset,
         marker,
-        idle_exit: idle_exit.clone(),
+        idle_exit: idle_exit::IdleExit::new(),
         validator,
     };
-
-    // Initial arm: if no client connects within 15 s, exit.
-    idle_exit.arm(|| {
-        tracing::info!("idle-exit timer fired; exiting");
-        std::process::exit(0);
-    });
 
     xpc_listener::run_listener(helper, HELPER_MACH_SERVICE_NAME)?;
     Ok(())
 }
 
+#[cfg(not(feature = "local-daemon"))]
 fn setup_logging() -> Result<()> {
     use tracing_subscriber::EnvFilter;
 
@@ -122,7 +125,21 @@ fn setup_logging() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "local-daemon")]
+fn setup_logging() -> Result<()> {
+    // Never create or follow a log path supplied by an unprivileged user.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    Ok(())
+}
+
 fn guard_launched_by_launchd() -> Result<()> {
+    #[cfg(feature = "local-daemon")]
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    anyhow::ensure!(unsafe { libc::geteuid() } == 0, "expected a system daemon");
+    // SAFETY: getppid and isatty only inspect process state and the stdin descriptor.
     let ppid = unsafe { libc::getppid() };
     let stdin_is_tty = unsafe { libc::isatty(std::io::stdin().as_raw_fd()) } == 1;
     if ppid != 1 || stdin_is_tty {

@@ -1,3 +1,4 @@
+// Modified by RainWatcher2077 to isolate the local daemon edition.
 use crate::mode::Modifiers;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -127,7 +128,12 @@ pub enum ConfigError {
 
 impl Config {
     pub fn default_path() -> Result<PathBuf, ConfigError> {
-        let dirs = ProjectDirs::from("io", "openlid", "app").ok_or(ConfigError::NoHome)?;
+        let dirs = if cfg!(feature = "local-daemon") {
+            ProjectDirs::from_path("io.github.rainwatcher2077.openlid".into())
+        } else {
+            ProjectDirs::from("io", "openlid", "app")
+        }
+        .ok_or(ConfigError::NoHome)?;
         Ok(dirs.config_dir().join("config.toml"))
     }
 
@@ -154,6 +160,9 @@ impl Config {
     /// explicit at call sites that actually want it.
     pub fn migrate_v1_to_v2() -> Result<PathBuf, ConfigError> {
         let v2 = Self::default_path()?;
+        if cfg!(feature = "local-daemon") {
+            return Ok(v2);
+        }
         let v1 = Self::v1_legacy_path();
         Self::migrate_v1_to_v2_paths(&v2, v1.as_deref())?;
         Ok(v2)
